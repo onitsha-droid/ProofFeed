@@ -20,12 +20,27 @@ export interface RetentionPoint {
   cohortSize: number;
 }
 
+export interface ReputationStatus {
+  stakedAmountStroops: string;
+  openDisputes: number;
+  totalDisputes: number;
+  upheldDisputes: number;
+}
+
 interface UseCreatorReportResult {
   metrics: CreatorMetrics | null;
   retention: RetentionPoint[];
+  reputation: ReputationStatus;
   loading: boolean;
   error: string | null;
 }
+
+const DEFAULT_REPUTATION: ReputationStatus = {
+  stakedAmountStroops: '0',
+  openDisputes: 0,
+  totalDisputes: 0,
+  upheldDisputes: 0,
+};
 
 const INDEXER_URL = import.meta.env.VITE_INDEXER_URL ?? 'http://localhost:3001';
 
@@ -41,6 +56,7 @@ const INDEXER_URL = import.meta.env.VITE_INDEXER_URL ?? 'http://localhost:3001';
 export function useCreatorReport(creatorAddress: string): UseCreatorReportResult {
   const [metrics, setMetrics] = useState<CreatorMetrics | null>(null);
   const [retention, setRetention] = useState<RetentionPoint[]>([]);
+  const [reputation, setReputation] = useState<ReputationStatus>(DEFAULT_REPUTATION);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,9 +76,10 @@ export function useCreatorReport(creatorAddress: string): UseCreatorReportResult
       setRetention([]);
 
       try {
-        const [metricsRes, retentionRes] = await Promise.all([
+        const [metricsRes, retentionRes, reputationRes] = await Promise.all([
           fetch(`${INDEXER_URL}/api/creators/${encodeURIComponent(creatorAddress)}/metrics`),
           fetch(`${INDEXER_URL}/api/creators/${encodeURIComponent(creatorAddress)}/retention`),
+          fetch(`${INDEXER_URL}/api/creators/${encodeURIComponent(creatorAddress)}/reputation`).catch(() => null),
         ]);
 
         if (!metricsRes.ok) {
@@ -72,14 +89,18 @@ export function useCreatorReport(creatorAddress: string): UseCreatorReportResult
           throw new Error(`Retention fetch failed: HTTP ${retentionRes.status}`);
         }
 
-        const [metricsData, retentionData] = await Promise.all([
+        const [metricsData, retentionData, reputationData] = await Promise.all([
           metricsRes.json() as Promise<CreatorMetrics>,
           retentionRes.json() as Promise<RetentionPoint[]>,
+          reputationRes && reputationRes.ok
+            ? (reputationRes.json() as Promise<ReputationStatus>)
+            : Promise.resolve(DEFAULT_REPUTATION),
         ]);
 
         if (!cancelled) {
           setMetrics(metricsData);
           setRetention(Array.isArray(retentionData) ? retentionData : []);
+          setReputation(reputationData ?? DEFAULT_REPUTATION);
         }
       } catch (err) {
         if (!cancelled) {
@@ -100,5 +121,5 @@ export function useCreatorReport(creatorAddress: string): UseCreatorReportResult
     };
   }, [creatorAddress]); // Re-run whenever the address changes (or on fresh mount).
 
-  return { metrics, retention, loading, error };
+  return { metrics, retention, reputation, loading, error };
 }

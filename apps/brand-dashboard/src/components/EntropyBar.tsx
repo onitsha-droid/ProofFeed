@@ -1,5 +1,3 @@
-import React from 'react';
-
 interface EntropyBarProps {
   /** 0–1 irregularity score, or null when insufficient data is available. */
   score: number | null;

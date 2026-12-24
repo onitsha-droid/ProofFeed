@@ -1,4 +1,3 @@
-import React from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { LookupPage } from './pages/LookupPage';
 import { ReportPage } from './pages/ReportPage';

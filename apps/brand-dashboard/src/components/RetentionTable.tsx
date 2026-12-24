@@ -1,4 +1,3 @@
-import React from 'react';
 import type { RetentionPoint } from '../hooks/useCreatorReport';
 
 interface RetentionTableProps {

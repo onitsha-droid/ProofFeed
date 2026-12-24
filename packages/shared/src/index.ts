@@ -96,3 +96,14 @@ export interface PaymentEvent {
   timestamp: number; // Unix seconds
   isRenewal: boolean;
 }
+
+/**
+ * Creator collateral and dispute status from ReputationStake, as returned by:
+ *   GET /api/creators/:address/reputation
+ */
+export interface ReputationStatus {
+  stakedAmountStroops: string;
+  openDisputes: number;
+  totalDisputes: number;
+  upheldDisputes: number;
+}

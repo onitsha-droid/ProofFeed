@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { useCreatorReport } from '../hooks/useCreatorReport';
 import { MetricCard } from '../components/MetricCard';
@@ -9,11 +9,6 @@ const ENTROPY_DISCLAIMER =
   'This score reflects statistical irregularity in payment timing and amounts. A higher score ' +
   'suggests more natural variation typical of organic audiences. This is a confidence signal ' +
   'only — it is not proof of fraud or its absence. ProofFeed cannot guarantee subscriber authenticity.';
-
-function truncateAddress(address: string): string {
-  if (address.length <= 16) return address;
-  return `${address.slice(0, 8)}…${address.slice(-8)}`;
-}
 
 /**
  * Convert a stroops string to a human-readable USDC amount.
@@ -36,7 +31,7 @@ export function ReportPage() {
   const { address } = useParams<{ address: string }>();
   const creatorAddress = address ?? '';
 
-  const { metrics, retention, loading, error } = useCreatorReport(creatorAddress);
+  const { metrics, retention, reputation, loading, error } = useCreatorReport(creatorAddress);
   const [copied, setCopied] = useState(false);
 
   const generatedAt = new Date().toISOString();
@@ -211,6 +206,33 @@ export function ReportPage() {
               label="Churn Rate"
               value={`${churnRate}%`}
               subtitle={`${metrics.churnEvents} of ${totalEverSubscribed.toLocaleString()} ever-subscribed`}
+            />
+          </div>
+        </section>
+
+        {/* ── Reputation Stake & Disputes ── */}
+        <section style={{ marginBottom: 40 }}>
+          <h2 style={sectionHeadingStyle}>Reputation Collateral &amp; Disputes</h2>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))',
+              gap: 16,
+            }}
+          >
+            <MetricCard
+              label="Staked Collateral"
+              value={`$${stroopsToUsdc(reputation.stakedAmountStroops)}`}
+              subtitle="USDC locked in ReputationStake"
+            />
+            <MetricCard
+              label="Open Disputes"
+              value={reputation.openDisputes.toLocaleString()}
+            />
+            <MetricCard
+              label="Upheld (Slashed)"
+              value={reputation.upheldDisputes.toLocaleString()}
+              subtitle={`${reputation.totalDisputes} total disputes`}
             />
           </div>
         </section>

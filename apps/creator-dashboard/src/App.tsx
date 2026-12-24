@@ -17,6 +17,7 @@ import { useWallet, WalletState } from './hooks/useWallet';
 import ConnectWallet from './components/ConnectWallet';
 import OnboardingPage from './pages/OnboardingPage';
 import StatsPage from './pages/StatsPage';
+import SubscribePage from './pages/SubscribePage';
 import BadgeRedirect from './pages/BadgeRedirect';
 
 // ---------------------------------------------------------------------------
@@ -148,6 +149,7 @@ export default function App(): React.ReactElement {
               </RequireWallet>
             }
           />
+          <Route path="/subscribe/:address" element={<SubscribePage />} />
           <Route path="/badge/:address" element={<BadgeRedirect />} />
           {/* Catch-all */}
           <Route path="*" element={<Navigate to="/" replace />} />

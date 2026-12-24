@@ -1,7 +1,7 @@
 /**
  * useWallet.ts
  *
- * Thin wrapper around @creit-tech/stellar-wallets-kit.
+ * Thin wrapper around @creit.tech/stellar-wallets-kit.
  *
  * Exposes:
  *   address      — the connected Stellar public key, or null
@@ -17,7 +17,7 @@ import {
   WalletNetwork,
   allowAllModules,
   FREIGHTER_ID,
-} from '@creit-tech/stellar-wallets-kit';
+} from '@creit.tech/stellar-wallets-kit';
 
 const NETWORK_PASSPHRASE =
   import.meta.env.VITE_NETWORK_PASSPHRASE ?? 'Test SDF Network ; September 2015';

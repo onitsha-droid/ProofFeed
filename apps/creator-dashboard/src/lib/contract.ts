@@ -20,10 +20,11 @@ import {
   TransactionBuilder,
   BASE_FEE,
   nativeToScVal,
+  scValToNative,
   Address,
   xdr,
 } from '@stellar/stellar-sdk';
-import { StellarWalletsKit } from '@creit-tech/stellar-wallets-kit';
+import { StellarWalletsKit } from '@creit.tech/stellar-wallets-kit';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -54,9 +55,9 @@ export interface Tier {
 
 /** Convert a Tier array to the ScVal representation expected by the contract. */
 function tiersToScVal(tiers: Tier[]): xdr.ScVal {
-  // The contract expects a Vec<Map<Symbol, Val>> where each map has keys:
+  // The Rust Tier struct expects:
   //   "id"    → u32
-  //   "name"  → String
+  //   "name"  → Symbol
   //   "price" → i128
   const tierVals = tiers.map((tier) => {
     return xdr.ScVal.scvMap([
@@ -66,7 +67,10 @@ function tiersToScVal(tiers: Tier[]): xdr.ScVal {
       }),
       new xdr.ScMapEntry({
         key: xdr.ScVal.scvSymbol('name'),
-        val: nativeToScVal(tier.name, { type: 'string' }),
+        val: nativeToScVal(
+          tier.name.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 32),
+          { type: 'symbol' }
+        ),
       }),
       new xdr.ScMapEntry({
         key: xdr.ScVal.scvSymbol('price'),
@@ -77,25 +81,12 @@ function tiersToScVal(tiers: Tier[]): xdr.ScVal {
   return xdr.ScVal.scvVec(tierVals);
 }
 
-// ---------------------------------------------------------------------------
-// registerCreator
-// ---------------------------------------------------------------------------
-
-/**
- * Build, simulate, sign, and submit a `register_creator` transaction to the
- * SubscriptionRegistry contract.
- *
- * @param kit      The connected StellarWalletsKit instance (holds the signer).
- * @param address  The creator's Stellar public key.
- * @param tiers    The subscription tiers to register.
- * @returns        The transaction hash of the submitted transaction.
- *
- * @throws If simulation fails, the user rejects signing, or the tx errors.
- */
-export async function registerCreator(
+/** Shared helper to simulate, sign, submit, and poll a Soroban contract call. */
+async function invokeAndWait(
   kit: StellarWalletsKit,
-  address: string,
-  tiers: Tier[]
+  signerAddress: string,
+  method: string,
+  ...args: xdr.ScVal[]
 ): Promise<string> {
   if (!CONTRACT_ID) {
     throw new Error(
@@ -103,87 +94,146 @@ export async function registerCreator(
     );
   }
 
-  const server = new SorobanRpc.Server(RPC_URL, { allowHttp: true });
+  const server = new SorobanRpc.Server(RPC_URL, {
+    allowHttp: RPC_URL.startsWith('http://'),
+  });
   const contract = new Contract(CONTRACT_ID);
+  const account = await server.getAccount(signerAddress);
 
-  // ---- 1. Fetch the creator's account to get the sequence number ----------
-  const account = await server.getAccount(address);
-
-  // ---- 2. Build the transaction --------------------------------------------
   const tx = new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
-    .addOperation(
-      contract.call(
-        'register_creator',
-        // creator: Address
-        new Address(address).toScVal(),
-        // tiers: Vec<Tier>
-        tiersToScVal(tiers)
-      )
-    )
+    .addOperation(contract.call(method, ...args))
     .setTimeout(30)
     .build();
 
-  // ---- 3. Simulate to get the resource footprint ---------------------------
   const simResult = await server.simulateTransaction(tx);
-
   if (SorobanRpc.Api.isSimulationError(simResult)) {
     throw new Error(`Simulation failed: ${simResult.error}`);
   }
 
-  // Assemble the transaction with the simulated auth and resource limits.
-  const preparedTx = SorobanRpc.assembleTransaction(
-    tx,
-    simResult
-  ).build();
-
-  // ---- 4. Sign the transaction via the connected wallet --------------------
+  const preparedTx = SorobanRpc.assembleTransaction(tx, simResult).build();
   const { signedTxXdr } = await kit.signTransaction(preparedTx.toXDR(), {
     networkPassphrase: NETWORK_PASSPHRASE,
   });
 
-  // ---- 5. Submit -----------------------------------------------------------
   const signedTx = TransactionBuilder.fromXDR(
     signedTxXdr,
     NETWORK_PASSPHRASE
   ) as Transaction;
 
   const sendResult = await server.sendTransaction(signedTx);
-
   if (sendResult.status === 'ERROR') {
     throw new Error(
       `Transaction submission failed: ${JSON.stringify(sendResult.errorResult)}`
     );
   }
 
-  // Poll until the transaction is confirmed (DUPLICATE or SUCCESS) or fails.
   const txHash = sendResult.hash;
-  let attempts = 0;
-  const MAX_ATTEMPTS = 20;
-  const POLL_INTERVAL_MS = 2_000;
-
-  while (attempts < MAX_ATTEMPTS) {
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+  for (let attempts = 0; attempts < 20; attempts++) {
+    await new Promise((r) => setTimeout(r, 2_000));
     const statusResult = await server.getTransaction(txHash);
-
     if (statusResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
       return txHash;
     }
-
     if (statusResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
       throw new Error(`Transaction failed on-chain. Hash: ${txHash}`);
     }
-
-    // Status is NOT_FOUND (still pending) — keep polling.
-    attempts++;
   }
+  throw new Error(`Transaction not confirmed after 20 attempts. Hash: ${txHash}`);
+}
 
-  throw new Error(
-    `Transaction not confirmed after ${MAX_ATTEMPTS} attempts. Hash: ${txHash}`
+export async function registerCreator(
+  kit: StellarWalletsKit,
+  address: string,
+  tiers: Tier[]
+): Promise<string> {
+  return invokeAndWait(
+    kit,
+    address,
+    'register_creator',
+    new Address(address).toScVal(),
+    tiersToScVal(tiers)
   );
 }
 
-// TODO(payment): subscribe() call would go here for fan flow
-// export async function subscribe(kit, subscriberAddress, creatorAddress, tierId) { ... }
+/** Subscribe a fan to a creator's tier (transfers USDC via SAC on-chain). */
+export async function subscribeToCreator(
+  kit: StellarWalletsKit,
+  subscriberAddress: string,
+  creatorAddress: string,
+  tierId: number
+): Promise<string> {
+  return invokeAndWait(
+    kit,
+    subscriberAddress,
+    'subscribe',
+    new Address(subscriberAddress).toScVal(),
+    new Address(creatorAddress).toScVal(),
+    nativeToScVal(tierId, { type: 'u32' })
+  );
+}
+
+/** Renew an active subscription (enforces renewal cooldown on-chain). */
+export async function renewSubscription(
+  kit: StellarWalletsKit,
+  subscriberAddress: string,
+  creatorAddress: string
+): Promise<string> {
+  return invokeAndWait(
+    kit,
+    subscriberAddress,
+    'renew',
+    new Address(subscriberAddress).toScVal(),
+    new Address(creatorAddress).toScVal()
+  );
+}
+
+/** Cancel an active subscription. */
+export async function cancelSubscription(
+  kit: StellarWalletsKit,
+  subscriberAddress: string,
+  creatorAddress: string
+): Promise<string> {
+  return invokeAndWait(
+    kit,
+    subscriberAddress,
+    'cancel',
+    new Address(subscriberAddress).toScVal(),
+    new Address(creatorAddress).toScVal()
+  );
+}
+
+/** Read a creator's registered tiers from the SubscriptionRegistry contract. */
+export async function getCreatorTiers(creatorAddress: string): Promise<Tier[]> {
+  if (!CONTRACT_ID) return [];
+  const server = new SorobanRpc.Server(RPC_URL, {
+    allowHttp: RPC_URL.startsWith('http://'),
+  });
+  const contract = new Contract(CONTRACT_ID);
+  const dummyAccount = await server.getAccount(creatorAddress);
+  const tx = new TransactionBuilder(dummyAccount, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call('get_tiers', new Address(creatorAddress).toScVal()))
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(sim) || !sim.result) {
+    return [];
+  }
+  const raw = scValToNative(sim.result.retval) as Array<{
+    id: number;
+    name: string;
+    price: bigint;
+  }>;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((t) => ({
+    id: Number(t.id),
+    name: String(t.name),
+    price: BigInt(t.price),
+  }));
+}

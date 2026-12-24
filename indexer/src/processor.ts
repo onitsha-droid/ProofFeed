@@ -91,11 +91,13 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
     else if (isDisputeOpenedEvent(event)) eventType = 'DisputeOpened';
     else eventType = 'DisputeResolved';
 
-    await client.query(
+    const insertRawResult = await client.query(
       `
       INSERT INTO raw_events
         (contract_id, event_type, ledger_sequence, transaction_hash, payload)
       VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (transaction_hash, event_type, ledger_sequence) DO NOTHING
+      RETURNING id
       `,
       [
         event.contractId,
@@ -105,6 +107,12 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
         JSON.stringify(eventToPayload(event)),
       ]
     );
+
+    if (insertRawResult.rowCount === 0) {
+      // Event already indexed (e.g. ledger replay after restart) — skip idempotently.
+      await client.query('COMMIT');
+      return;
+    }
 
     // ------------------------------------------------------------------
     // 2. Insert into the typed table

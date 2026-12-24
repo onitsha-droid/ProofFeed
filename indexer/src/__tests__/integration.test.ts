@@ -312,10 +312,10 @@ describe('computeEntropyScore', () => {
    * Creates a minimal PaymentRow for entropy testing.
    * We only need amount_stroops and payment_timestamp.
    */
-  function makeRow(amount: number, timestamp: number): PaymentRow {
+  function makeRow(amount: number, timestamp: number, subscriber: string = SUB_1): PaymentRow {
     return {
       id: 1,
-      subscriber_address: SUB_1,
+      subscriber_address: subscriber,
       creator_address: CREATOR_A,
       amount_stroops: amount.toString(),
       payment_timestamp: timestamp.toString(),
@@ -340,16 +340,16 @@ describe('computeEntropyScore', () => {
     // 10 payments with irregular timing and varied amounts.
     const baseTs = 1_700_000_000;
     const rows: PaymentRow[] = [
-      makeRow(10_000_000, baseTs),
-      makeRow(25_000_000, baseTs + 15 * 86400),   // 15 days later, 2.5 USDC
-      makeRow(5_000_000,  baseTs + 17 * 86400),   // 2 days later, 0.5 USDC
-      makeRow(50_000_000, baseTs + 45 * 86400),   // 28 days, 5 USDC
-      makeRow(10_000_000, baseTs + 47 * 86400),   // 2 days
-      makeRow(30_000_000, baseTs + 90 * 86400),   // 43 days, 3 USDC
-      makeRow(15_000_000, baseTs + 92 * 86400),   // 2 days, 1.5 USDC
-      makeRow(60_000_000, baseTs + 150 * 86400),  // 58 days, 6 USDC
-      makeRow(10_000_000, baseTs + 152 * 86400),  // 2 days
-      makeRow(40_000_000, baseTs + 210 * 86400),  // 58 days, 4 USDC
+      makeRow(10_000_000, baseTs, 'GSUB_A'),
+      makeRow(25_000_000, baseTs + 15 * 86400, 'GSUB_B'),   // 15 days later, 2.5 USDC
+      makeRow(5_000_000,  baseTs + 17 * 86400, 'GSUB_C'),   // 2 days later, 0.5 USDC
+      makeRow(50_000_000, baseTs + 45 * 86400, 'GSUB_D'),   // 28 days, 5 USDC
+      makeRow(10_000_000, baseTs + 47 * 86400, 'GSUB_E'),   // 2 days
+      makeRow(30_000_000, baseTs + 90 * 86400, 'GSUB_F'),   // 43 days, 3 USDC
+      makeRow(15_000_000, baseTs + 92 * 86400, 'GSUB_G'),   // 2 days, 1.5 USDC
+      makeRow(60_000_000, baseTs + 150 * 86400, 'GSUB_H'),  // 58 days, 6 USDC
+      makeRow(10_000_000, baseTs + 152 * 86400, 'GSUB_I'),  // 2 days
+      makeRow(40_000_000, baseTs + 210 * 86400, 'GSUB_J'),  // 58 days, 4 USDC
     ];
     const score = computeEntropyScore(rows);
     expect(score).toBeGreaterThan(0.5);
@@ -397,5 +397,18 @@ describe('Raw event storage', () => {
     );
     expect(result.rows[0].event_type).toBe('CreatorRegistered');
     expect(result.rows[1].event_type).toBe('PaymentRecorded');
+  });
+
+  it('replaying the same event is idempotent and does not double-count revenue', async () => {
+    await processEvent(pool, makeCreatorRegistered());
+    const pay = makePayment(SUB_1, CREATOR_A, 10_000_000n, MARCH_2024, false, 101);
+    await processEvent(pool, pay);
+    await processEvent(pool, pay);
+
+    const rawCount = await pool.query(`SELECT COUNT(*) AS count FROM raw_events`);
+    expect(parseInt(rawCount.rows[0].count, 10)).toBe(2);
+
+    const metrics = await getMetrics(CREATOR_A);
+    expect(BigInt(metrics!.lifetime_revenue_stroops)).toBe(10_000_000n);
   });
 });

@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS raw_events (
     ledger_sequence  BIGINT      NOT NULL,
     transaction_hash TEXT        NOT NULL,
     payload          JSONB       NOT NULL,
-    indexed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    indexed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (transaction_hash, event_type, ledger_sequence)
 );
 
 -- ---------------------------------------------------------------------------

@@ -21,25 +21,17 @@
 //! All invalid-state conditions are surfaced through [`ContractError`], which
 //! is encoded as a `u32` in the Soroban error-type ABI so callers can pattern-
 //! match the error code without inspecting strings.
-//!
-//! ## TODOs for future contributors
-//!
-//! TODO(payment): The subscribe/renew functions do NOT yet transfer stablecoin
-//!   tokens. A production implementation must invoke the stablecoin contract's
-//!   `transfer` to move funds from the subscriber to the creator (or an escrow
-//!   address). The stablecoin contract address should be stored in contract
-//!   storage during initialisation.
-//!
-//! TODO(renewal-window): renew() does not enforce a cooldown or expiry window.
-//!   A production contract should reject renewals that arrive before the
-//!   current subscription period ends.
 
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracterror, contracttype,
-    vec, Address, Env, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, vec, Address, Env,
+    Vec,
 };
+
+/// Default minimum interval (seconds) between renewals for the same
+/// (subscriber, creator) pair (~29 days).
+pub const DEFAULT_RENEWAL_COOLDOWN_SECS: u64 = 2_505_600;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -68,6 +60,21 @@ pub enum ContractError {
     /// `renew` was called but the subscriber has no prior payment history with
     /// this creator, so there is nothing to renew.
     NoSubscriptionToRenew = 4,
+
+    /// The contract has already been initialised.
+    AlreadyInitialized = 5,
+
+    /// The contract has not been initialised yet.
+    NotInitialized = 6,
+
+    /// A tier was supplied with a non-positive price.
+    InvalidTierPrice = 7,
+
+    /// `renew` was called before the renewal cooldown window elapsed.
+    RenewalTooEarly = 8,
+
+    /// `renew` was called for a cancelled/inactive subscription.
+    SubscriptionNotActive = 9,
 }
 
 // ---------------------------------------------------------------------------
@@ -78,6 +85,8 @@ pub enum ContractError {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    /// Contract-level configuration (payment token, renewal cooldown).
+    Config,
     /// Per-creator aggregate stats.  Key: creator Address.
     CreatorStats(Address),
     /// Per-creator tier list.  Key: creator Address.
@@ -87,6 +96,16 @@ pub enum DataKey {
     /// Active subscription flag per (subscriber, creator).
     /// `true` when the subscriber has an active (non-cancelled) subscription.
     ActiveSub(Address, Address),
+}
+
+/// Contract-level configuration stored in instance storage.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistryConfig {
+    /// Stablecoin / Stellar Asset Contract address used for payments.
+    pub token: Address,
+    /// Minimum seconds required between consecutive payments/renewals.
+    pub renewal_cooldown_secs: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +211,28 @@ pub struct SubscriptionRegistry;
 #[contractimpl]
 impl SubscriptionRegistry {
     // -----------------------------------------------------------------------
+    // initialize
+    // -----------------------------------------------------------------------
+
+    /// Initialise the contract with the payment `token` (e.g. USDC SAC) and
+    /// `renewal_cooldown_secs` (minimum seconds between renewals).
+    pub fn initialize(
+        env: Env,
+        token: Address,
+        renewal_cooldown_secs: u64,
+    ) -> Result<(), ContractError> {
+        if env.storage().instance().has(&DataKey::Config) {
+            return Err(ContractError::AlreadyInitialized);
+        }
+        let config = RegistryConfig {
+            token,
+            renewal_cooldown_secs,
+        };
+        env.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // register_creator
     // -----------------------------------------------------------------------
 
@@ -208,11 +249,20 @@ impl SubscriptionRegistry {
     ///
     /// # Errors
     ///
-    /// This function is infallible — there is no invalid state it can reach
-    /// (a creator is free to re-register at any time).
-    pub fn register_creator(env: Env, creator: Address, tiers: Vec<Tier>) {
+    /// - [`ContractError::InvalidTierPrice`] — any tier has `price <= 0`.
+    pub fn register_creator(
+        env: Env,
+        creator: Address,
+        tiers: Vec<Tier>,
+    ) -> Result<(), ContractError> {
         // Access control: only the creator themselves may register.
         creator.require_auth();
+
+        for i in 0..tiers.len() {
+            if tiers.get(i).unwrap().price <= 0 {
+                return Err(ContractError::InvalidTierPrice);
+            }
+        }
 
         let tier_count = tiers.len();
 
@@ -242,6 +292,8 @@ impl SubscriptionRegistry {
             creator,
             tier_count,
         });
+
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -249,7 +301,7 @@ impl SubscriptionRegistry {
     // -----------------------------------------------------------------------
 
     /// Record a new subscription from `subscriber` to `creator` under
-    /// `tier_id`.
+    /// `tier_id` and transfer the tier price in the configured stablecoin.
     ///
     /// The `subscriber` address must authorise this call.
     ///
@@ -259,16 +311,13 @@ impl SubscriptionRegistry {
     ///
     /// # Errors
     ///
+    /// - [`ContractError::NotInitialized`] — `initialize` has not been called.
     /// - [`ContractError::CreatorNotFound`] — the creator has never called
     ///   `register_creator`.
     /// - [`ContractError::TierNotFound`] — `tier_id` does not exist in the
     ///   creator's current tier list.
     /// - [`ContractError::AlreadySubscribed`] — the subscriber already has an
     ///   active subscription to this creator.
-    ///
-    /// # TODOs
-    ///
-    /// TODO(payment): transfer stablecoin from subscriber to creator.
     pub fn subscribe(
         env: Env,
         subscriber: Address,
@@ -277,6 +326,8 @@ impl SubscriptionRegistry {
     ) -> Result<(), ContractError> {
         // Access control: only the subscriber themselves may subscribe.
         subscriber.require_auth();
+
+        let config = Self::load_config(&env)?;
 
         // Guard: creator must be registered.
         if !env
@@ -300,6 +351,10 @@ impl SubscriptionRegistry {
         if already_active {
             return Err(ContractError::AlreadySubscribed);
         }
+
+        // Settle stablecoin payment on-chain from subscriber to creator.
+        let token_client = token::Client::new(&env, &config.token);
+        token_client.transfer(&subscriber, &creator, &amount);
 
         let timestamp = env.ledger().timestamp();
 
@@ -344,7 +399,8 @@ impl SubscriptionRegistry {
     // renew
     // -----------------------------------------------------------------------
 
-    /// Record a subscription renewal for an existing subscriber/creator pair.
+    /// Record a subscription renewal for an existing subscriber/creator pair
+    /// and transfer the renewal amount in the configured stablecoin.
     ///
     /// The `subscriber` address must authorise this call.
     ///
@@ -357,14 +413,13 @@ impl SubscriptionRegistry {
     ///
     /// # Errors
     ///
+    /// - [`ContractError::NotInitialized`] — `initialize` has not been called.
     /// - [`ContractError::NoSubscriptionToRenew`] — the subscriber has no
     ///   payment history with this creator (they must call `subscribe` first).
-    ///
-    /// # TODOs
-    ///
-    /// TODO(payment): transfer stablecoin from subscriber to creator.
-    /// TODO(renewal-window): reject renewals that arrive before the current
-    ///   subscription period ends.
+    /// - [`ContractError::SubscriptionNotActive`] — the subscription was
+    ///   cancelled; the subscriber must call `subscribe` again.
+    /// - [`ContractError::RenewalTooEarly`] — the renewal cooldown window has
+    ///   not elapsed since the last payment.
     pub fn renew(
         env: Env,
         subscriber: Address,
@@ -373,14 +428,34 @@ impl SubscriptionRegistry {
         // Access control: only the subscriber themselves may renew.
         subscriber.require_auth();
 
+        let config = Self::load_config(&env)?;
+
         // Derive renewal amount from the subscriber's most recent payment.
         let history = Self::load_history(&env, &subscriber, &creator);
         if history.is_empty() {
             return Err(ContractError::NoSubscriptionToRenew);
         }
-        let amount = history.get(history.len() - 1).unwrap().amount;
 
+        let is_active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .unwrap_or(false);
+        if !is_active {
+            return Err(ContractError::SubscriptionNotActive);
+        }
+
+        let last_payment = history.get(history.len() - 1).unwrap();
+        let amount = last_payment.amount;
         let timestamp = env.ledger().timestamp();
+
+        if timestamp < last_payment.timestamp.saturating_add(config.renewal_cooldown_secs) {
+            return Err(ContractError::RenewalTooEarly);
+        }
+
+        // Settle stablecoin renewal payment on-chain.
+        let token_client = token::Client::new(&env, &config.token);
+        token_client.transfer(&subscriber, &creator, &amount);
 
         let event = PaymentEvent {
             subscriber: subscriber.clone(),
@@ -428,24 +503,49 @@ impl SubscriptionRegistry {
         // Access control: only the subscriber themselves may cancel.
         subscriber.require_auth();
 
+        let was_active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .unwrap_or(false);
+
         // Clear active-subscription flag.
         env.storage().persistent().set(
             &DataKey::ActiveSub(subscriber.clone(), creator.clone()),
             &false,
         );
 
-        let mut stats = Self::load_or_default_stats(&env, &creator);
-        stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
-        stats.churn_events = stats.churn_events.saturating_add(1);
-        env.storage()
-            .persistent()
-            .set(&DataKey::CreatorStats(creator.clone()), &stats);
+        if was_active {
+            let mut stats = Self::load_or_default_stats(&env, &creator);
+            stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
+            stats.churn_events = stats.churn_events.saturating_add(1);
+            env.storage()
+                .persistent()
+                .set(&DataKey::CreatorStats(creator.clone()), &stats);
+        }
 
         env.events().publish_event(&SubscriptionCancelled {
             subscriber,
             creator,
             timestamp: env.ledger().timestamp(),
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // View helpers
+    // -----------------------------------------------------------------------
+
+    /// Return the configured payment token address.
+    pub fn get_token(env: Env) -> Result<Address, ContractError> {
+        Ok(Self::load_config(&env)?.token)
+    }
+
+    /// Return the registered tiers for a creator (empty if unregistered).
+    pub fn get_tiers(env: Env, creator: Address) -> Vec<Tier> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Tiers(creator))
+            .unwrap_or_else(|| vec![&env])
     }
 
     // -----------------------------------------------------------------------
@@ -479,6 +579,13 @@ impl SubscriptionRegistry {
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    fn load_config(env: &Env) -> Result<RegistryConfig, ContractError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config)
+            .ok_or(ContractError::NotInitialized)
+    }
 
     fn load_or_default_stats(env: &Env, creator: &Address) -> CreatorStats {
         env.storage()

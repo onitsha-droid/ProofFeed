@@ -13,8 +13,8 @@ extern crate std;
 
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events},
-    vec, Address, Env, Event,
+    testutils::{Address as _, Events, Ledger as _},
+    token, vec, Address, Env, Event,
 };
 
 use crate::{
@@ -26,13 +26,27 @@ use crate::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Stand up a fresh Env, deploy the contract, and return `(env, contract_id)`.
-fn setup() -> (Env, Address) {
+/// Stand up a fresh Env, deploy a mock USDC SAC + SubscriptionRegistry,
+/// initialise it, and return `(env, contract_id, token_id)`.
+fn setup_with_cooldown(cooldown_secs: u64) -> (Env, Address, Address) {
     let env = Env::default();
-    // Allow all auth during tests so we don't have to mock individual signers.
     env.mock_all_auths();
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let contract_id = env.register(SubscriptionRegistry, ());
-    (env, contract_id)
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    client.initialize(&token_id, &cooldown_secs);
+    (env, contract_id, token_id)
+}
+
+fn setup() -> (Env, Address, Address) {
+    setup_with_cooldown(0)
+}
+
+fn mint_token(env: &Env, token_id: &Address, to: &Address, amount: i128) {
+    token::StellarAssetClient::new(env, token_id).mint(to, &amount);
 }
 
 /// Build a small `Vec<Tier>` for use in registration tests.
@@ -58,7 +72,7 @@ fn make_tiers(env: &Env) -> soroban_sdk::Vec<Tier> {
 
 #[test]
 fn test_register_creator_initialises_stats() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let tiers = make_tiers(&env);
@@ -75,12 +89,13 @@ fn test_register_creator_initialises_stats() {
 fn test_register_creator_does_not_reset_existing_stats() {
     // If a creator re-registers (e.g. to update tiers), their aggregate
     // counters must be preserved.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
     let tiers = make_tiers(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &tiers);
     client.subscribe(&subscriber, &creator, &1);
 
@@ -106,7 +121,7 @@ fn test_register_creator_does_not_reset_existing_stats() {
 
 #[test]
 fn test_register_creator_emits_creator_registered_event() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let tiers = make_tiers(&env);
@@ -129,11 +144,12 @@ fn test_register_creator_emits_creator_registered_event() {
 
 #[test]
 fn test_subscribe_increments_active_subscribers() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
 
@@ -143,11 +159,12 @@ fn test_subscribe_increments_active_subscribers() {
 
 #[test]
 fn test_subscribe_records_payment_event() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
 
@@ -163,12 +180,14 @@ fn test_subscribe_records_payment_event() {
 
 #[test]
 fn test_subscribe_accumulates_lifetime_revenue() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let sub1 = Address::generate(&env);
     let sub2 = Address::generate(&env);
 
+    mint_token(&env, &token_id, &sub1, 50_000_000);
+    mint_token(&env, &token_id, &sub2, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&sub1, &creator, &1); // 5_000_000
     client.subscribe(&sub2, &creator, &2); // 15_000_000
@@ -187,11 +206,12 @@ fn test_subscribe_emits_payment_recorded_event() {
     // Each client invocation is a separate simulated transaction; only events
     // from the most recent call are visible in env.events().all().  This test
     // therefore focuses on the subscribe call in isolation.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &2); // tier 2 = 15_000_000
 
@@ -217,7 +237,7 @@ fn test_subscribe_emits_payment_recorded_event() {
 
 #[test]
 fn test_subscribe_returns_creator_not_found_for_unregistered_creator() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let unregistered_creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
@@ -228,7 +248,7 @@ fn test_subscribe_returns_creator_not_found_for_unregistered_creator() {
 
 #[test]
 fn test_subscribe_returns_tier_not_found_for_invalid_tier() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
@@ -240,11 +260,12 @@ fn test_subscribe_returns_tier_not_found_for_invalid_tier() {
 
 #[test]
 fn test_subscribe_returns_already_subscribed_on_duplicate() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
 
@@ -256,11 +277,12 @@ fn test_subscribe_returns_already_subscribed_on_duplicate() {
 #[test]
 fn test_subscribe_allowed_again_after_cancel() {
     // After cancelling, a subscriber should be able to re-subscribe.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.cancel(&subscriber, &creator);
@@ -277,11 +299,12 @@ fn test_subscribe_allowed_again_after_cancel() {
 
 #[test]
 fn test_renew_records_renewal_event() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.renew(&subscriber, &creator);
@@ -299,11 +322,12 @@ fn test_renew_records_renewal_event() {
 
 #[test]
 fn test_renew_does_not_change_active_subscriber_count() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.renew(&subscriber, &creator);
@@ -314,11 +338,12 @@ fn test_renew_does_not_change_active_subscriber_count() {
 
 #[test]
 fn test_renew_accumulates_lifetime_revenue() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &2); // 15_000_000
     client.renew(&subscriber, &creator); // +15_000_000
@@ -334,11 +359,12 @@ fn test_renew_accumulates_lifetime_revenue() {
 #[test]
 fn test_renew_emits_payment_recorded_event_with_is_renewal_true() {
     // env.events() reflects only the most recent client invocation.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.renew(&subscriber, &creator);
@@ -365,7 +391,7 @@ fn test_renew_emits_payment_recorded_event_with_is_renewal_true() {
 
 #[test]
 fn test_renew_returns_no_subscription_to_renew_with_no_history() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
@@ -382,11 +408,12 @@ fn test_renew_returns_no_subscription_to_renew_with_no_history() {
 
 #[test]
 fn test_cancel_decrements_active_subscribers() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.cancel(&subscriber, &creator);
@@ -397,11 +424,12 @@ fn test_cancel_decrements_active_subscribers() {
 
 #[test]
 fn test_cancel_increments_churn_events() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.cancel(&subscriber, &creator);
@@ -413,7 +441,7 @@ fn test_cancel_increments_churn_events() {
 #[test]
 fn test_cancel_does_not_underflow_active_subscribers() {
     // cancel() on an unsubscribed address should saturate at 0, not panic.
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
@@ -432,11 +460,12 @@ fn test_cancel_does_not_underflow_active_subscribers() {
 #[test]
 fn test_cancel_emits_subscription_cancelled_event() {
     // env.events() reflects only the most recent client invocation.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.cancel(&subscriber, &creator);
@@ -461,7 +490,7 @@ fn test_cancel_emits_subscription_cancelled_event() {
 
 #[test]
 fn test_get_creator_stats_returns_zeros_for_unknown_creator() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
@@ -477,7 +506,7 @@ fn test_get_creator_stats_returns_zeros_for_unknown_creator() {
 
 #[test]
 fn test_get_subscriber_history_returns_empty_for_no_activity() {
-    let (env, contract_id) = setup();
+    let (env, contract_id, _) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
@@ -489,11 +518,12 @@ fn test_get_subscriber_history_returns_empty_for_no_activity() {
 #[test]
 fn test_get_subscriber_history_full_lifecycle() {
     // subscribe → renew → renew produces 3 events, in order.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let subscriber = Address::generate(&env);
 
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&subscriber, &creator, &1);
     client.renew(&subscriber, &creator);
@@ -510,15 +540,128 @@ fn test_get_subscriber_history_full_lifecycle() {
 #[test]
 fn test_get_subscriber_history_is_isolated_per_pair() {
     // Two different (subscriber, creator) pairs must not share history.
-    let (env, contract_id) = setup();
+    let (env, contract_id, token_id) = setup();
     let client = SubscriptionRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let sub_a = Address::generate(&env);
     let sub_b = Address::generate(&env);
 
+    mint_token(&env, &token_id, &sub_a, 50_000_000);
     client.register_creator(&creator, &make_tiers(&env));
     client.subscribe(&sub_a, &creator, &1);
 
     let history_b = client.get_subscriber_history(&sub_b, &creator);
     assert!(history_b.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// SAC token settlement & renewal cooldown
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_subscribe_and_renew_transfer_real_tokens() {
+    let (env, contract_id, token_id) = setup();
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+
+    client.subscribe(&subscriber, &creator, &2); // 15_000_000
+    assert_eq!(token_client.balance(&subscriber), 35_000_000);
+    assert_eq!(token_client.balance(&creator), 15_000_000);
+
+    client.renew(&subscriber, &creator); // +15_000_000
+    assert_eq!(token_client.balance(&subscriber), 20_000_000);
+    assert_eq!(token_client.balance(&creator), 30_000_000);
+}
+
+#[test]
+fn test_renewal_cooldown_enforced() {
+    let cooldown = 2_505_600_u64;
+    let (env, contract_id, token_id) = setup_with_cooldown(cooldown);
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+
+    env.ledger().set_timestamp(1_000_000);
+    client.subscribe(&subscriber, &creator, &1);
+
+    // Too early: only 100 seconds elapsed.
+    env.ledger().set_timestamp(1_000_100);
+    assert_eq!(
+        client.try_renew(&subscriber, &creator),
+        Err(Ok(ContractError::RenewalTooEarly))
+    );
+
+    // After cooldown elapses, renewal succeeds.
+    env.ledger().set_timestamp(1_000_000 + cooldown);
+    client.renew(&subscriber, &creator);
+    assert_eq!(client.get_creator_stats(&creator).lifetime_revenue, 10_000_000);
+}
+
+#[test]
+fn test_renew_rejected_after_cancel() {
+    let (env, contract_id, token_id) = setup();
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+    client.subscribe(&subscriber, &creator, &1);
+    client.cancel(&subscriber, &creator);
+
+    assert_eq!(
+        client.try_renew(&subscriber, &creator),
+        Err(Ok(ContractError::SubscriptionNotActive))
+    );
+}
+
+#[test]
+fn test_initialize_errors_and_views() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token_id = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let contract_id = env.register(SubscriptionRegistry, ());
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+
+    // Calling get_token before initialize returns NotInitialized.
+    assert_eq!(client.try_get_token(), Err(Ok(ContractError::NotInitialized)));
+
+    client.initialize(&token_id, &86_400);
+    assert_eq!(client.get_token(), token_id);
+
+    // Second initialize returns AlreadyInitialized.
+    assert_eq!(
+        client.try_initialize(&token_id, &86_400),
+        Err(Ok(ContractError::AlreadyInitialized))
+    );
+
+    // Invalid tier price rejected.
+    let creator = Address::generate(&env);
+    let bad_tiers = vec![
+        &env,
+        Tier {
+            id: 1,
+            price: 0,
+            name: symbol_short!("free"),
+        },
+    ];
+    assert_eq!(
+        client.try_register_creator(&creator, &bad_tiers),
+        Err(Ok(ContractError::InvalidTierPrice))
+    );
+
+    // Valid registration visible via get_tiers.
+    client.register_creator(&creator, &make_tiers(&env));
+    assert_eq!(client.get_tiers(&creator).len(), 2);
 }

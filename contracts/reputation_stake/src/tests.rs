@@ -14,7 +14,7 @@ extern crate std;
 
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
-    Address, Env, String,
+    token, Address, Env, String,
 };
 
 use crate::{
@@ -29,17 +29,23 @@ use crate::{
 const COOLDOWN: u32 = 100; // short cooldown for tests
 const STAKE_AMOUNT: i128 = 1_000_000;
 
-/// Set up a fresh Env with the contract deployed and initialised.
+/// Set up a fresh Env with a mock SAC token and ReputationStake deployed and
+/// initialised.
 ///
-/// Returns `(env, contract_id, arbitrator)`.
-fn setup() -> (Env, Address, Address) {
+/// Returns `(env, contract_id, arbitrator, token_id, slash_recipient)`.
+fn setup() -> (Env, Address, Address, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let contract_id = env.register(ReputationStake, ());
     let arbitrator = Address::generate(&env);
+    let slash_recipient = Address::generate(&env);
     let client = ReputationStakeClient::new(&env, &contract_id);
-    client.initialize(&arbitrator, &COOLDOWN);
-    (env, contract_id, arbitrator)
+    client.initialize(&arbitrator, &COOLDOWN, &token_id, &slash_recipient);
+    (env, contract_id, arbitrator, token_id, slash_recipient)
 }
 
 /// Advance the ledger sequence by `n` ledgers.
@@ -49,8 +55,9 @@ fn advance_ledger(env: &Env, n: u32) {
     });
 }
 
-/// Register a creator's stake (panics on error).
-fn stake(client: &ReputationStakeClient, creator: &Address) {
+/// Mint collateral and register a creator's stake (panics on error).
+fn stake(env: &Env, token_id: &Address, client: &ReputationStakeClient, creator: &Address) {
+    token::StellarAssetClient::new(env, token_id).mint(creator, &STAKE_AMOUNT);
     client.stake(creator, &STAKE_AMOUNT);
 }
 
@@ -62,22 +69,27 @@ fn stake(client: &ReputationStakeClient, creator: &Address) {
 fn test_initialize_sets_config() {
     let env = Env::default();
     env.mock_all_auths();
+    let token_id = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     let contract_id = env.register(ReputationStake, ());
     let client = ReputationStakeClient::new(&env, &contract_id);
     let arbitrator = Address::generate(&env);
+    let slash_recipient = Address::generate(&env);
 
-    client.initialize(&arbitrator, &COOLDOWN);
+    client.initialize(&arbitrator, &COOLDOWN, &token_id, &slash_recipient);
     // Verify initialisation by performing a subsequent staking call.
     let creator = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&creator, &STAKE_AMOUNT);
     client.stake(&creator, &STAKE_AMOUNT);
 }
 
 #[test]
 fn test_initialize_returns_error_on_second_call() {
-    let (env, contract_id, arbitrator) = setup();
+    let (env, contract_id, arbitrator, token_id, slash_recipient) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
 
-    let result = client.try_initialize(&arbitrator, &COOLDOWN);
+    let result = client.try_initialize(&arbitrator, &COOLDOWN, &token_id, &slash_recipient);
     assert_eq!(result, Err(Ok(ContractError::AlreadyInitialized)));
 }
 
@@ -87,11 +99,11 @@ fn test_initialize_returns_error_on_second_call() {
 
 #[test]
 fn test_stake_stores_record() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let record = client.get_stake(&creator).unwrap();
     assert_eq!(record.amount, STAKE_AMOUNT);
@@ -100,7 +112,7 @@ fn test_stake_stores_record() {
 
 #[test]
 fn test_stake_returns_error_for_zero_amount() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, _, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
@@ -110,11 +122,11 @@ fn test_stake_returns_error_for_zero_amount() {
 
 #[test]
 fn test_stake_returns_error_when_already_staked() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let result = client.try_stake(&creator, &STAKE_AMOUNT);
     assert_eq!(result, Err(Ok(ContractError::AlreadyStaked)));
@@ -138,11 +150,11 @@ fn test_stake_returns_error_when_not_initialized() {
 
 #[test]
 fn test_withdraw_succeeds_after_cooldown() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
     advance_ledger(&env, COOLDOWN);
 
     client.withdraw(&creator);
@@ -157,11 +169,11 @@ fn test_withdraw_succeeds_after_cooldown() {
 
 #[test]
 fn test_withdraw_fails_before_cooldown() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
     // Advance by less than the required cooldown.
     advance_ledger(&env, COOLDOWN - 1);
 
@@ -171,7 +183,7 @@ fn test_withdraw_fails_before_cooldown() {
 
 #[test]
 fn test_withdraw_fails_when_no_stake() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, _, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
 
@@ -185,12 +197,12 @@ fn test_withdraw_fails_when_no_stake() {
 
 #[test]
 fn test_withdraw_blocked_by_open_dispute() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
     advance_ledger(&env, COOLDOWN);
 
     // Open a dispute.
@@ -206,12 +218,12 @@ fn test_withdraw_blocked_by_open_dispute() {
 fn test_withdraw_unblocked_after_dispute_rejected() {
     // A rejected dispute (outcome = Rejected) decrements open_disputes,
     // allowing withdrawal after cooldown.
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
     advance_ledger(&env, COOLDOWN);
 
     let evidence = String::from_str(&env, "ipfs://Qm123abc");
@@ -231,12 +243,12 @@ fn test_withdraw_unblocked_after_dispute_rejected() {
 
 #[test]
 fn test_raise_dispute_creates_record() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "ipfs://Qmabc");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -249,12 +261,12 @@ fn test_raise_dispute_creates_record() {
 
 #[test]
 fn test_raise_dispute_increments_open_disputes_on_stake() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "evidence_hash");
     client.raise_dispute(&creator, &disputer, &evidence);
@@ -265,7 +277,7 @@ fn test_raise_dispute_increments_open_disputes_on_stake() {
 
 #[test]
 fn test_raise_dispute_returns_error_when_no_stake() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, _, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
@@ -278,12 +290,12 @@ fn test_raise_dispute_returns_error_when_no_stake() {
 
 #[test]
 fn test_raise_dispute_ids_are_monotonically_increasing() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let ev = String::from_str(&env, "e1");
     let id0 = client.raise_dispute(&creator, &disputer, &ev);
@@ -297,12 +309,14 @@ fn test_raise_dispute_ids_are_monotonically_increasing() {
 
 #[test]
 fn test_resolve_dispute_slash_zeroes_stake() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, slash_recipient) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
+    assert_eq!(token_client.balance(&contract_id), STAKE_AMOUNT);
 
     let evidence = String::from_str(&env, "fraud_proof_hash");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -310,20 +324,22 @@ fn test_resolve_dispute_slash_zeroes_stake() {
     // Arbitrator upholds the dispute.
     client.resolve_dispute(&dispute_id, &true);
 
-    // Stake amount should be zeroed out.
+    // Stake amount should be zeroed out and transferred to slash_recipient.
     let record = client.get_stake(&creator).unwrap();
     assert_eq!(record.amount, 0);
     assert_eq!(record.open_disputes, 0);
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(token_client.balance(&slash_recipient), STAKE_AMOUNT);
 }
 
 #[test]
 fn test_resolve_dispute_slash_updates_dispute_status() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "evidence");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -342,12 +358,12 @@ fn test_resolve_dispute_slash_updates_dispute_status() {
 
 #[test]
 fn test_resolve_dispute_no_slash_preserves_stake() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "evidence");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -362,12 +378,12 @@ fn test_resolve_dispute_no_slash_preserves_stake() {
 
 #[test]
 fn test_resolve_dispute_rejected_updates_dispute_status() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "evidence");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -386,7 +402,7 @@ fn test_resolve_dispute_rejected_updates_dispute_status() {
 
 #[test]
 fn test_resolve_dispute_returns_error_for_unknown_id() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, _, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
 
     let result = client.try_resolve_dispute(&99, &true);
@@ -395,12 +411,12 @@ fn test_resolve_dispute_returns_error_for_unknown_id() {
 
 #[test]
 fn test_resolve_dispute_returns_error_on_double_resolution() {
-    let (env, contract_id, _) = setup();
+    let (env, contract_id, _, token_id, _) = setup();
     let client = ReputationStakeClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
     let disputer = Address::generate(&env);
 
-    stake(&client, &creator);
+    stake(&env, &token_id, &client, &creator);
 
     let evidence = String::from_str(&env, "evidence");
     let dispute_id = client.raise_dispute(&creator, &disputer, &evidence);
@@ -409,4 +425,22 @@ fn test_resolve_dispute_returns_error_on_double_resolution() {
     // Resolving again should fail.
     let result = client.try_resolve_dispute(&dispute_id, &true);
     assert_eq!(result, Err(Ok(ContractError::DisputeAlreadyResolved)));
+}
+
+#[test]
+fn test_stake_and_withdraw_transfer_real_tokens() {
+    let (env, contract_id, _, token_id, _) = setup();
+    let client = ReputationStakeClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let creator = Address::generate(&env);
+
+    stake(&env, &token_id, &client, &creator);
+    assert_eq!(token_client.balance(&creator), 0);
+    assert_eq!(token_client.balance(&contract_id), STAKE_AMOUNT);
+
+    advance_ledger(&env, COOLDOWN);
+    client.withdraw(&creator);
+
+    assert_eq!(token_client.balance(&creator), STAKE_AMOUNT);
+    assert_eq!(token_client.balance(&contract_id), 0);
 }

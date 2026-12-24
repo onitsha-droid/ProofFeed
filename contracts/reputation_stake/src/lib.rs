@@ -17,25 +17,12 @@
 //!
 //! See `DESIGN.md` for a detailed explanation of the arbitration model and
 //! explicit out-of-scope items.
-//!
-//! ## TODOs for future contributors
-//!
-//! TODO(payment): `stake` and `slash` currently manipulate an in-contract
-//!   counter instead of transferring stablecoin tokens.  A production
-//!   implementation must call the stablecoin contract's `transfer` to move
-//!   funds from the staker/to the slash destination.
-//!
-//! TODO(multi-arbitrator): The arbitrator is a single address set at
-//!   initialisation.  Upgrading to a multi-sig or DAO governance model is
-//!   explicitly out of scope for MVP.
-//!
-//! TODO(appeals): There is no appeal mechanism.  A resolved dispute is final.
 
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracterror, contracttype,
-    Address, Env, String,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+    String,
 };
 
 // ---------------------------------------------------------------------------
@@ -218,6 +205,10 @@ pub struct Config {
     /// Minimum number of ledgers that must pass after staking before a
     /// creator can withdraw, provided there are no open disputes.
     pub cooldown_ledgers: u32,
+    /// Stablecoin / SAC token address used for collateral.
+    pub token: Address,
+    /// Recipient address for slashed collateral.
+    pub slash_recipient: Address,
 }
 
 // ---------------------------------------------------------------------------
@@ -233,8 +224,8 @@ impl ReputationStake {
     // initialize
     // -----------------------------------------------------------------------
 
-    /// Initialise the contract with the designated arbitrator address and the
-    /// withdrawal cooldown period.
+    /// Initialise the contract with the designated arbitrator address,
+    /// withdrawal cooldown period, collateral `token`, and `slash_recipient`.
     ///
     /// Must be called exactly once.  Subsequent calls return
     /// [`ContractError::AlreadyInitialized`].
@@ -246,6 +237,8 @@ impl ReputationStake {
         env: Env,
         arbitrator: Address,
         cooldown_ledgers: u32,
+        token: Address,
+        slash_recipient: Address,
     ) -> Result<(), ContractError> {
         if env.storage().instance().has(&DataKey::Config) {
             return Err(ContractError::AlreadyInitialized);
@@ -253,6 +246,8 @@ impl ReputationStake {
         let config = Config {
             arbitrator,
             cooldown_ledgers,
+            token,
+            slash_recipient,
         };
         env.storage().instance().set(&DataKey::Config, &config);
         Ok(())
@@ -262,7 +257,8 @@ impl ReputationStake {
     // stake
     // -----------------------------------------------------------------------
 
-    /// Lock `amount` units of collateral for `creator`.
+    /// Lock `amount` units of stablecoin collateral for `creator` in the
+    /// contract's escrow account.
     ///
     /// The `creator` address must authorise this call.  The creator must not
     /// already have an active stake (call `withdraw` first to re-stake).
@@ -274,11 +270,6 @@ impl ReputationStake {
     /// - [`ContractError::NotInitialized`] — contract not yet set up.
     /// - [`ContractError::ZeroStake`] — amount must be greater than zero.
     /// - [`ContractError::AlreadyStaked`] — creator already has an active stake.
-    ///
-    /// # TODOs
-    ///
-    /// TODO(payment): transfer `amount` of stablecoin from `creator` into the
-    ///   contract's escrow account.
     pub fn stake(
         env: Env,
         creator: Address,
@@ -298,6 +289,10 @@ impl ReputationStake {
         {
             return Err(ContractError::AlreadyStaked);
         }
+
+        let config = Self::load_config(&env);
+        let token_client = token::Client::new(&env, &config.token);
+        token_client.transfer(&creator, &env.current_contract_address(), &amount);
 
         let record = StakeRecord {
             amount,
@@ -370,6 +365,12 @@ impl ReputationStake {
         }
 
         let amount = record.amount;
+
+        // Transfer escrowed collateral back to creator if > 0.
+        if amount > 0 {
+            let token_client = token::Client::new(&env, &config.token);
+            token_client.transfer(&env.current_contract_address(), &creator, &amount);
+        }
 
         // Remove the stake record.
         env.storage()
@@ -532,13 +533,20 @@ impl ReputationStake {
             record.open_disputes = record.open_disputes.saturating_sub(1);
 
             if slash {
-                // Slash: zero out the stake amount.
-                // TODO(payment): send record.amount to a slash destination instead.
                 let slashed_amount = record.amount;
                 record.amount = 0;
                 env.storage()
                     .persistent()
                     .set(&DataKey::Stake(dispute.creator.clone()), &record);
+
+                if slashed_amount > 0 {
+                    let token_client = token::Client::new(&env, &config.token);
+                    token_client.transfer(
+                        &env.current_contract_address(),
+                        &config.slash_recipient,
+                        &slashed_amount,
+                    );
+                }
 
                 env.events().publish_event(&StakeSlashed {
                     creator: dispute.creator.clone(),
@@ -584,6 +592,12 @@ impl ReputationStake {
         env.storage()
             .persistent()
             .get(&DataKey::Dispute(dispute_id))
+    }
+
+    /// Return the contract configuration if initialised.
+    pub fn get_config(env: Env) -> Result<Config, ContractError> {
+        Self::require_initialized(&env)?;
+        Ok(Self::load_config(&env))
     }
 
     // -----------------------------------------------------------------------

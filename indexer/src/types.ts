@@ -97,18 +97,65 @@ export interface SubscriptionCancelledEvent {
 }
 
 // ---------------------------------------------------------------------------
+// ReputationStake events
+// ---------------------------------------------------------------------------
+
+export interface StakeDepositedEvent {
+  kind: 'StakeDeposited';
+  contractId: string;
+  ledgerSequence: number;
+  transactionHash: string;
+  creator: string;
+  amountStroops: bigint;
+  ledger: number;
+}
+
+export interface StakeWithdrawnEvent {
+  kind: 'StakeWithdrawn';
+  contractId: string;
+  ledgerSequence: number;
+  transactionHash: string;
+  creator: string;
+  amountStroops: bigint;
+  ledger: number;
+}
+
+export interface DisputeOpenedEvent {
+  contractId: string;
+  ledgerSequence: number;
+  transactionHash: string;
+  disputeId: number;
+  creator: string;
+  disputer: string;
+  evidenceRef: string;
+  ledger: number;
+}
+
+export interface DisputeResolvedEvent {
+  contractId: string;
+  ledgerSequence: number;
+  transactionHash: string;
+  disputeId: number;
+  creator: string;
+  slashed: boolean;
+  ledger: number;
+}
+
+// ---------------------------------------------------------------------------
 // Union type
 // ---------------------------------------------------------------------------
 
 /**
- * Discriminated union of all three ProofFeed contract events.
- * Use with type guards (isPaymentRecordedEvent etc.) or switch on a tag field
- * added by the parser.
+ * Discriminated union of all ProofFeed contract events.
  */
 export type SorobanEvent =
   | CreatorRegisteredEvent
   | PaymentRecordedEvent
-  | SubscriptionCancelledEvent;
+  | SubscriptionCancelledEvent
+  | StakeDepositedEvent
+  | StakeWithdrawnEvent
+  | DisputeOpenedEvent
+  | DisputeResolvedEvent;
 
 // ---------------------------------------------------------------------------
 // Type guards
@@ -125,7 +172,7 @@ export function isCreatorRegisteredEvent(
 export function isPaymentRecordedEvent(
   e: SorobanEvent
 ): e is PaymentRecordedEvent {
-  return 'amountStroops' in e;
+  return 'amountStroops' in e && 'isRenewal' in e;
 }
 
 /** True when e is a SubscriptionCancelledEvent. */
@@ -133,6 +180,30 @@ export function isSubscriptionCancelledEvent(
   e: SorobanEvent
 ): e is SubscriptionCancelledEvent {
   return !('tierCount' in e) && !('amountStroops' in e) && 'timestamp' in e;
+}
+
+export function isStakeDepositedEvent(
+  e: SorobanEvent
+): e is StakeDepositedEvent {
+  return 'kind' in e && e.kind === 'StakeDeposited';
+}
+
+export function isStakeWithdrawnEvent(
+  e: SorobanEvent
+): e is StakeWithdrawnEvent {
+  return 'kind' in e && e.kind === 'StakeWithdrawn';
+}
+
+export function isDisputeOpenedEvent(
+  e: SorobanEvent
+): e is DisputeOpenedEvent {
+  return 'evidenceRef' in e;
+}
+
+export function isDisputeResolvedEvent(
+  e: SorobanEvent
+): e is DisputeResolvedEvent {
+  return 'slashed' in e;
 }
 
 // ---------------------------------------------------------------------------

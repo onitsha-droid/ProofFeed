@@ -13,7 +13,11 @@ CREATE TABLE IF NOT EXISTS raw_events (
                          CHECK (event_type IN (
                              'CreatorRegistered',
                              'PaymentRecorded',
-                             'SubscriptionCancelled'
+                             'SubscriptionCancelled',
+                             'StakeDeposited',
+                             'StakeWithdrawn',
+                             'DisputeOpened',
+                             'DisputeResolved'
                          )),
     ledger_sequence  BIGINT      NOT NULL,
     transaction_hash TEXT        NOT NULL,
@@ -113,4 +117,17 @@ CREATE TABLE IF NOT EXISTS cohort_retention (
 CREATE TABLE IF NOT EXISTS indexer_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- creator_reputation
+-- Derived from ReputationStake contract events.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS creator_reputation (
+    creator_address       TEXT        PRIMARY KEY,
+    staked_amount_stroops BIGINT      NOT NULL DEFAULT 0,
+    open_disputes         INT         NOT NULL DEFAULT 0,
+    total_disputes        INT         NOT NULL DEFAULT 0,
+    upheld_disputes       INT         NOT NULL DEFAULT 0,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

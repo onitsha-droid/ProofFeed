@@ -72,49 +72,57 @@ async function setLastProcessedLedger(
 async function pollOnce(
   server: SorobanRpc.Server,
   pool: Pool,
-  contractId: string,
+  contractIds: string[],
   fromLedger: number
 ): Promise<number> {
-  // getEvents accepts a startLedger; use fromLedger + 1 to avoid reprocessing
-  // the last ledger we already handled.
-  const startLedger = fromLedger > 0 ? fromLedger + 1 : undefined;
-
-  // TODO(prod): The Soroban RPC getEvents API has pagination; in production
-  //   you must loop through pages using the paging_token until you've consumed
-  //   all events up to the current ledger.
-  const response = await server.getEvents({
-    startLedger: startLedger,
-    filters: [
-      {
-        type: 'contract',
-        contractIds: [contractId],
-      },
-    ],
-  });
-
+  let startLedger: number | undefined =
+    fromLedger > 0 ? fromLedger + 1 : undefined;
+  let cursor: string | undefined;
   let highestLedger = fromLedger;
 
-  for (const rawEvent of response.events) {
-    // The SDK returns fully decoded events; adapt to our RawSorobanEvent shape.
-    // TODO(prod): The exact field names depend on the SDK version. Audit
-    //   against SorobanRpc.Api.EventResponse when upgrading the SDK.
-    const raw: RawSorobanEvent = {
-      contractId: rawEvent.contractId,
-      ledger: rawEvent.ledger,
-      txHash: rawEvent.txHash,
-      // topic and value are xdr.ScVal arrays/value from the SDK
-      topic: rawEvent.topic,
-      value: rawEvent.value,
-    };
+  // Paginate through all available events up to the latest ledger.
+  while (true) {
+    const request: Parameters<SorobanRpc.Server['getEvents']>[0] = cursor
+      ? {
+          cursor,
+          filters: [{ type: 'contract', contractIds }],
+        }
+      : {
+          startLedger,
+          filters: [{ type: 'contract', contractIds }],
+        };
 
-    const parsed = parseEvent(raw);
-    if (parsed !== null) {
-      await processEvent(pool, parsed);
+    const response = await server.getEvents(request);
+
+    if (response.events.length === 0) {
+      break;
     }
 
-    if (rawEvent.ledger > highestLedger) {
-      highestLedger = rawEvent.ledger;
+    for (const rawEvent of response.events) {
+      const raw: RawSorobanEvent = {
+        contractId: (rawEvent.contractId ?? '').toString(),
+        ledger: rawEvent.ledger,
+        txHash: rawEvent.txHash,
+        topic: rawEvent.topic,
+        value: rawEvent.value,
+      };
+
+      const parsed = parseEvent(raw);
+      if (parsed !== null) {
+        await processEvent(pool, parsed);
+      }
+
+      if (rawEvent.ledger > highestLedger) {
+        highestLedger = rawEvent.ledger;
+      }
+      cursor = rawEvent.pagingToken;
     }
+
+    // Stop when fewer events than a full page or no cursor advance.
+    if (!cursor || response.events.length < 100) {
+      break;
+    }
+    startLedger = undefined;
   }
 
   return highestLedger;
@@ -138,6 +146,7 @@ async function pollOnce(
  */
 export async function startListener(pool: Pool): Promise<never> {
   const contractId = process.env.CONTRACT_ID;
+  const reputationContractId = process.env.REPUTATION_CONTRACT_ID;
   const rpcUrl = process.env.SOROBAN_RPC_URL;
   const pollIntervalMs = parseInt(
     process.env.POLL_INTERVAL_MS ?? '5000',
@@ -151,13 +160,17 @@ export async function startListener(pool: Pool): Promise<never> {
     throw new Error('SOROBAN_RPC_URL environment variable is not set.');
   }
 
-  // TODO(prod): Pass allowHttp: true only in development; require HTTPS in
-  //   production by removing this option.
-  const server = new SorobanRpc.Server(rpcUrl, { allowHttp: true });
+  const contractIds = reputationContractId
+    ? [contractId, reputationContractId]
+    : [contractId];
+
+  const server = new SorobanRpc.Server(rpcUrl, {
+    allowHttp: rpcUrl.startsWith('http://'),
+  });
 
   let lastLedger = await getLastProcessedLedger(pool);
   console.log(
-    `[listener] Starting from ledger ${lastLedger} (contract: ${contractId})`
+    `[listener] Starting from ledger ${lastLedger} (contracts: ${contractIds.join(', ')})`
   );
 
   let consecutiveErrors = 0;
@@ -166,7 +179,7 @@ export async function startListener(pool: Pool): Promise<never> {
   // eslint-disable-next-line no-constant-condition
   while (true) {
     try {
-      const newHighest = await pollOnce(server, pool, contractId, lastLedger);
+      const newHighest = await pollOnce(server, pool, contractIds, lastLedger);
 
       if (newHighest > lastLedger) {
         lastLedger = newHighest;

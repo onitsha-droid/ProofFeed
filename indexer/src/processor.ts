@@ -13,7 +13,11 @@ import { Pool } from 'pg';
 import {
   SorobanEvent,
   isCreatorRegisteredEvent,
+  isDisputeOpenedEvent,
+  isDisputeResolvedEvent,
   isPaymentRecordedEvent,
+  isStakeDepositedEvent,
+  isStakeWithdrawnEvent,
   isSubscriptionCancelledEvent,
 } from './types';
 import { computeCreatorMetrics, computeCohortRetention } from './metrics';
@@ -23,10 +27,10 @@ import { computeCreatorMetrics, computeCohortRetention } from './metrics';
 // ---------------------------------------------------------------------------
 
 /**
- * Returns the creator address from any ProofFeed event so we know which
- * creator's metrics to recompute after inserting.
+ * Returns the creator address from any subscription event so we know when
+ * subscription metrics/retention need recomputation.
  */
-function creatorOf(event: SorobanEvent): string | null {
+function subscriptionCreatorOf(event: SorobanEvent): string | null {
   if (isCreatorRegisteredEvent(event)) return event.creator;
   if (isPaymentRecordedEvent(event)) return event.creator;
   if (isSubscriptionCancelledEvent(event)) return event.creator;
@@ -69,7 +73,7 @@ function eventToPayload(event: SorobanEvent): object {
  * @param event — typed ProofFeed event from parser.ts
  */
 export async function processEvent(pool: Pool, event: SorobanEvent): Promise<void> {
-  const creator = creatorOf(event);
+  const creator = subscriptionCreatorOf(event);
 
   const client = await pool.connect();
   try {
@@ -81,7 +85,11 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
     let eventType: string;
     if (isCreatorRegisteredEvent(event)) eventType = 'CreatorRegistered';
     else if (isPaymentRecordedEvent(event)) eventType = 'PaymentRecorded';
-    else eventType = 'SubscriptionCancelled';
+    else if (isSubscriptionCancelledEvent(event)) eventType = 'SubscriptionCancelled';
+    else if (isStakeDepositedEvent(event)) eventType = 'StakeDeposited';
+    else if (isStakeWithdrawnEvent(event)) eventType = 'StakeWithdrawn';
+    else if (isDisputeOpenedEvent(event)) eventType = 'DisputeOpened';
+    else eventType = 'DisputeResolved';
 
     await client.query(
       `
@@ -145,6 +153,53 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
           event.timestamp.toString(),
           event.ledgerSequence,
         ]
+      );
+    } else if (isStakeDepositedEvent(event)) {
+      await client.query(
+        `
+        INSERT INTO creator_reputation (creator_address, staked_amount_stroops, updated_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (creator_address) DO UPDATE SET
+          staked_amount_stroops = EXCLUDED.staked_amount_stroops,
+          updated_at = NOW()
+        `,
+        [event.creator, event.amountStroops.toString()]
+      );
+    } else if (isStakeWithdrawnEvent(event)) {
+      await client.query(
+        `
+        INSERT INTO creator_reputation (creator_address, staked_amount_stroops, updated_at)
+        VALUES ($1, 0, NOW())
+        ON CONFLICT (creator_address) DO UPDATE SET
+          staked_amount_stroops = 0,
+          updated_at = NOW()
+        `,
+        [event.creator]
+      );
+    } else if (isDisputeOpenedEvent(event)) {
+      await client.query(
+        `
+        INSERT INTO creator_reputation (creator_address, open_disputes, total_disputes, updated_at)
+        VALUES ($1, 1, 1, NOW())
+        ON CONFLICT (creator_address) DO UPDATE SET
+          open_disputes = creator_reputation.open_disputes + 1,
+          total_disputes = creator_reputation.total_disputes + 1,
+          updated_at = NOW()
+        `,
+        [event.creator]
+      );
+    } else if (isDisputeResolvedEvent(event)) {
+      await client.query(
+        `
+        INSERT INTO creator_reputation (creator_address, staked_amount_stroops, open_disputes, upheld_disputes, updated_at)
+        VALUES ($1, 0, 0, $2, NOW())
+        ON CONFLICT (creator_address) DO UPDATE SET
+          open_disputes = GREATEST(0, creator_reputation.open_disputes - 1),
+          upheld_disputes = creator_reputation.upheld_disputes + $2,
+          staked_amount_stroops = CASE WHEN $3 THEN 0 ELSE creator_reputation.staked_amount_stroops END,
+          updated_at = NOW()
+        `,
+        [event.creator, event.slashed ? 1 : 0, event.slashed]
       );
     }
 

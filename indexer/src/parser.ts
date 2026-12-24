@@ -35,12 +35,16 @@
  *   client bindings (stellar contract bindings) once they are stable.
  */
 
-import { xdr } from '@stellar/stellar-sdk';
+import { Address, xdr } from '@stellar/stellar-sdk';
 import {
   CreatorRegisteredEvent,
+  DisputeOpenedEvent,
+  DisputeResolvedEvent,
   PaymentRecordedEvent,
-  SubscriptionCancelledEvent,
   SorobanEvent,
+  StakeDepositedEvent,
+  StakeWithdrawnEvent,
+  SubscriptionCancelledEvent,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -83,40 +87,24 @@ function scValToSymbol(val: xdr.ScVal): string {
 }
 
 /**
- * Reads the string value from an Address ScVal (returns the strkey).
- *
- * TODO(prod): Use Address.contract() / Address.account() helpers from the SDK
- *   to handle both account and contract addresses correctly.
+ * Reads the string value from an Address ScVal (returns the G.../C... strkey).
  */
 function scValToAddress(val: xdr.ScVal): string {
   if (val.switch().name === 'scvAddress') {
-    const addr = val.address();
-    if (addr.switch().name === 'scAddressTypeAccount') {
-      // AccountID → G... strkey
-      return addr.accountId().publicKey().toString('base64'); // fallback
-      // TODO(prod): Use StrKey.encodeEd25519PublicKey for proper G... format
-    }
-    if (addr.switch().name === 'scAddressTypeContract') {
-      return addr.contractId().toString('hex');
-      // TODO(prod): Use StrKey.encodeContract for proper C... format
-    }
+    return Address.fromScVal(val).toString();
   }
   throw new Error(`Expected ScAddress, got ${val.switch().name}`);
 }
 
 /**
  * Reads an i128 or u64 from an ScVal as a JavaScript bigint.
- *
- * TODO(prod): Handle all numeric ScVal variants (scvI128, scvU64, scvU128,
- *   scvI64) explicitly with proper sign extension.
  */
 function scValToBigInt(val: xdr.ScVal): bigint {
   const name = val.switch().name;
   if (name === 'scvI128') {
     const parts = val.i128();
-    // hi is signed 64-bit, lo is unsigned 64-bit
-    const hi = BigInt(parts.hi().toString());
-    const lo = BigInt(parts.lo().toString());
+    const hi = BigInt.asIntN(64, BigInt(parts.hi().toString()));
+    const lo = BigInt.asUintN(64, BigInt(parts.lo().toString()));
     return (hi << 64n) | lo;
   }
   if (name === 'scvU64') {
@@ -129,6 +117,16 @@ function scValToBigInt(val: xdr.ScVal): bigint {
     return BigInt(val.i64().toString());
   }
   throw new Error(`Cannot convert ${name} to bigint`);
+}
+
+function scValToString(val: xdr.ScVal): string {
+  if (val.switch().name === 'scvString') {
+    return val.str().toString();
+  }
+  if (val.switch().name === 'scvSymbol') {
+    return val.sym().toString();
+  }
+  throw new Error(`Expected scvString or scvSymbol, got ${val.switch().name}`);
 }
 
 /**
@@ -300,6 +298,86 @@ function parseSubscriptionCancelled(
   };
 }
 
+function parseStakeEvent(
+  kind: 'StakeDeposited' | 'StakeWithdrawn',
+  raw: RawSorobanEvent,
+  fields: Map<string, xdr.ScVal>
+): StakeDepositedEvent | StakeWithdrawnEvent {
+  const creator = fields.get('creator');
+  const amount = fields.get('amount');
+  const ledger = fields.get('ledger');
+
+  if (!creator || !amount || !ledger) {
+    throw new Error(
+      `Stake event: missing fields. Got: ${[...fields.keys()].join(', ')}`
+    );
+  }
+
+  return {
+    kind,
+    contractId: raw.contractId,
+    ledgerSequence: raw.ledger,
+    transactionHash: raw.txHash,
+    creator: scValToAddress(creator),
+    amountStroops: scValToBigInt(amount),
+    ledger: scValToU32(ledger),
+  };
+}
+
+function parseDisputeOpened(
+  raw: RawSorobanEvent,
+  fields: Map<string, xdr.ScVal>
+): DisputeOpenedEvent {
+  const disputeId = fields.get('dispute_id');
+  const creator = fields.get('creator');
+  const disputer = fields.get('disputer');
+  const evidenceRef = fields.get('evidence_ref');
+  const ledger = fields.get('ledger');
+
+  if (!disputeId || !creator || !disputer || !evidenceRef || !ledger) {
+    throw new Error(
+      `DisputeOpened: missing fields. Got: ${[...fields.keys()].join(', ')}`
+    );
+  }
+
+  return {
+    contractId: raw.contractId,
+    ledgerSequence: raw.ledger,
+    transactionHash: raw.txHash,
+    disputeId: scValToU32(disputeId),
+    creator: scValToAddress(creator),
+    disputer: scValToAddress(disputer),
+    evidenceRef: scValToString(evidenceRef),
+    ledger: scValToU32(ledger),
+  };
+}
+
+function parseDisputeResolved(
+  raw: RawSorobanEvent,
+  fields: Map<string, xdr.ScVal>
+): DisputeResolvedEvent {
+  const disputeId = fields.get('dispute_id');
+  const creator = fields.get('creator');
+  const slashed = fields.get('slashed');
+  const ledger = fields.get('ledger');
+
+  if (!disputeId || !creator || slashed === undefined || !ledger) {
+    throw new Error(
+      `DisputeResolved: missing fields. Got: ${[...fields.keys()].join(', ')}`
+    );
+  }
+
+  return {
+    contractId: raw.contractId,
+    ledgerSequence: raw.ledger,
+    transactionHash: raw.txHash,
+    disputeId: scValToU32(disputeId),
+    creator: scValToAddress(creator),
+    slashed: scValToBool(slashed),
+    ledger: scValToU32(ledger),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -307,7 +385,7 @@ function parseSubscriptionCancelled(
 /**
  * Parses a raw Soroban event into a typed ProofFeed event.
  *
- * Returns null (with a warning log) for events that aren't one of the three
+ * Returns null (with a warning log) for events that aren't one of the
  * known ProofFeed event types, so the caller can safely skip unknown events
  * without crashing.
  *
@@ -325,10 +403,6 @@ export function parseEvent(raw: RawSorobanEvent): SorobanEvent | null {
     return null;
   }
 
-  // TODO(prod): The Soroban #[contractevent] macro may encode fields as
-  //   additional topics rather than in the value ScVal depending on the SDK
-  //   version. Confirm the layout via `stellar contract inspect` before
-  //   deploying to mainnet.
   let fields: Map<string, xdr.ScVal>;
   try {
     fields = scValToMap(raw.value);
@@ -348,9 +422,15 @@ export function parseEvent(raw: RawSorobanEvent): SorobanEvent | null {
         return parsePaymentRecorded(raw, fields);
       case 'SubscriptionCancelled':
         return parseSubscriptionCancelled(raw, fields);
+      case 'StakeDeposited':
+        return parseStakeEvent('StakeDeposited', raw, fields);
+      case 'StakeWithdrawn':
+        return parseStakeEvent('StakeWithdrawn', raw, fields);
+      case 'DisputeOpened':
+        return parseDisputeOpened(raw, fields);
+      case 'DisputeResolved':
+        return parseDisputeResolved(raw, fields);
       default:
-        // Unknown event type — skip silently. This is expected when the
-        // contract emits events that don't belong to ProofFeed's schema.
         console.debug(`[parser] Skipping unknown event type: ${eventName}`);
         return null;
     }

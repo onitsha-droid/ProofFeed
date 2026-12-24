@@ -67,11 +67,25 @@ export function computeEntropyScore(payments: PaymentRow[]): number {
   const amountCV = coefficientOfVariation(amounts);
   const amountEntropy = Math.tanh(amountCV);
 
-  // --- Weighted average ---
-  const score = 0.6 * timingEntropy + 0.4 * amountEntropy;
+  // --- Payer diversity (1 - Herfindahl-Hirschman Index) ---
+  // Normalised by (1 - 1/N) so N distinct payers scores 1.0 and 1 payer scores 0.0.
+  const counts = new Map<string, number>();
+  for (const p of payments) {
+    counts.set(p.subscriber_address, (counts.get(p.subscriber_address) ?? 0) + 1);
+  }
+  const n = payments.length;
+  let hhi = 0;
+  for (const c of counts.values()) {
+    const share = c / n;
+    hhi += share * share;
+  }
+  const maxDiversity = 1 - 1 / n;
+  const payerDiversity = maxDiversity > 0 ? (1 - hhi) / maxDiversity : 0;
 
-  // Clamp to [0, 1] as a safety net (tanh already guarantees < 1, but the
-  // weighted sum with non-tanh'd inputs could theoretically drift slightly).
+  // --- Weighted average ---
+  const score = 0.45 * timingEntropy + 0.25 * amountEntropy + 0.30 * payerDiversity;
+
+  // Clamp to [0, 1] as a safety net.
   return Math.min(1, Math.max(0, score));
 }
 

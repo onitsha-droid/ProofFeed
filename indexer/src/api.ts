@@ -39,6 +39,14 @@ interface CohortRetentionRow {
   retention_rate: string;
 }
 
+interface CreatorReputationRow {
+  creator_address: string;
+  staked_amount_stroops: string;
+  open_disputes: string;
+  total_disputes: string;
+  upheld_disputes: string;
+}
+
 // ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
@@ -135,6 +143,47 @@ function makeRouter(pool: Pool): express.Router {
         }));
 
         return res.json(rows);
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // ---- Creator reputation (stake + disputes) ------------------------------
+  router.get(
+    '/api/creators/:address/reputation',
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { address } = req.params;
+
+      try {
+        const result = await pool.query<CreatorReputationRow>(
+          `SELECT
+             creator_address,
+             staked_amount_stroops,
+             open_disputes,
+             total_disputes,
+             upheld_disputes
+           FROM creator_reputation
+           WHERE creator_address = $1`,
+          [address]
+        );
+
+        if (result.rows.length === 0) {
+          return res.json({
+            stakedAmountStroops: '0',
+            openDisputes: 0,
+            totalDisputes: 0,
+            upheldDisputes: 0,
+          });
+        }
+
+        const row = result.rows[0];
+        return res.json({
+          stakedAmountStroops: row.staked_amount_stroops,
+          openDisputes: Number(row.open_disputes),
+          totalDisputes: Number(row.total_disputes),
+          upheldDisputes: Number(row.upheld_disputes),
+        });
       } catch (err) {
         return next(err);
       }

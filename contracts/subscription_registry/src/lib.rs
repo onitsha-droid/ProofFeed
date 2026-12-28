@@ -93,6 +93,9 @@ pub enum ContractError {
 
     /// `renew` was called for a cancelled/inactive subscription.
     SubscriptionNotActive = 9,
+
+    /// Prepaid subscription `periods` must be between 1 and 12.
+    InvalidPeriods = 10,
 }
 
 // ---------------------------------------------------------------------------
@@ -346,8 +349,24 @@ impl SubscriptionRegistry {
         creator: Address,
         tier_id: u32,
     ) -> Result<(), ContractError> {
+        Self::subscribe_periods(env, subscriber, creator, tier_id, 1)
+    }
+
+    /// Subscribe for `periods` (1–12) billing cycles paid upfront in a single
+    /// stablecoin transfer so fans do not need to manually renew every month.
+    pub fn subscribe_periods(
+        env: Env,
+        subscriber: Address,
+        creator: Address,
+        tier_id: u32,
+        periods: u32,
+    ) -> Result<(), ContractError> {
         // Access control: only the subscriber themselves may subscribe.
         subscriber.require_auth();
+
+        if periods == 0 || periods > 12 {
+            return Err(ContractError::InvalidPeriods);
+        }
 
         let config = Self::load_config(&env)?;
         let period_secs = Self::subscription_period_secs(&config);
@@ -360,8 +379,9 @@ impl SubscriptionRegistry {
         Self::bump_persistent(&env, &tiers_key);
 
         // Guard: tier must exist and retrieve its price.
-        let amount = Self::tier_price(&env, &creator, tier_id)
+        let unit_price = Self::tier_price(&env, &creator, tier_id)
             .ok_or(ContractError::TierNotFound)?;
+        let amount = unit_price.saturating_mul(periods as i128);
 
         let timestamp = env.ledger().timestamp();
         let active_key = DataKey::ActiveSub(subscriber.clone(), creator.clone());
@@ -387,14 +407,16 @@ impl SubscriptionRegistry {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&subscriber, &creator, &amount);
 
-        // Mark subscription as active with an explicit expiry timestamp.
-        let new_expires_at = timestamp.saturating_add(period_secs);
+        // Mark subscription as active for `periods` billing cycles.
+        let new_expires_at = timestamp.saturating_add(period_secs.saturating_mul(periods as u64));
         env.storage().persistent().set(&active_key, &true);
         env.storage().persistent().set(&expires_key, &new_expires_at);
         Self::bump_persistent(&env, &active_key);
         Self::bump_persistent(&env, &expires_key);
 
         // Record payment event in bounded subscriber history.
+        // Note: store `unit_price` in PaymentEvent? No — match emitted PaymentRecorded
+        // amount so off-chain and on-chain revenue stay identical.
         let event = PaymentEvent {
             subscriber: subscriber.clone(),
             creator: creator.clone(),

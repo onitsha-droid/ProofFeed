@@ -716,3 +716,43 @@ fn test_payment_history_is_bounded() {
         31 * 5_000_000
     );
 }
+
+#[test]
+fn test_subscribe_periods_prepaid_and_validation() {
+    let cooldown = 2_505_600_u64; // 29 days -> 31-day single period
+    let (env, contract_id, token_id) = setup_with_cooldown(cooldown);
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    let tc = token::Client::new(&env, &token_id);
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+
+    // 0 and >12 rejected.
+    assert_eq!(
+        client.try_subscribe_periods(&subscriber, &creator, &1, &0),
+        Err(Ok(ContractError::InvalidPeriods))
+    );
+    assert_eq!(
+        client.try_subscribe_periods(&subscriber, &creator, &1, &13),
+        Err(Ok(ContractError::InvalidPeriods))
+    );
+
+    // Prepay 3 periods at 5 USDC = 15 USDC in one tx.
+    env.ledger().set_timestamp(1_000_000);
+    client.subscribe_periods(&subscriber, &creator, &1, &3);
+    assert_eq!(tc.balance(&creator), 15_000_000);
+    assert_eq!(client.get_creator_stats(&creator).active_subscribers, 1);
+
+    let single_period = cooldown + crate::RENEWAL_GRACE_SECS;
+    // Still active after 2.5 periods.
+    env.ledger()
+        .set_timestamp(1_000_000 + single_period * 2 + 100);
+    assert!(client.is_subscription_active(&subscriber, &creator));
+
+    // Lapsed after 3 periods.
+    env.ledger()
+        .set_timestamp(1_000_000 + single_period * 3 + 1);
+    assert!(!client.is_subscription_active(&subscriber, &creator));
+}

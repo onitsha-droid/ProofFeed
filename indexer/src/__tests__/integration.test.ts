@@ -183,18 +183,23 @@ async function getMetrics(creatorAddress: string): Promise<MetricsRow | null> {
 // ---------------------------------------------------------------------------
 
 describe('Subscription lifecycle', () => {
+  // Use current-time timestamps so subscribers fall within the active
+  // subscription window (default 31 days) enforced by computeCreatorMetrics.
+  const recentBase = () => BigInt(Math.floor(Date.now() / 1000) - 3600);
+
   it('3 subscribers subscribe → active_subscribers=3, correct revenue, churn=0', async () => {
     // Register creator.
     await processEvent(pool, makeCreatorRegistered());
 
     // Three subscribers, different amounts (different tiers).
+    const base = recentBase();
     const amount1 = 10_000_000n; // 1 USDC in stroops
     const amount2 = 20_000_000n; // 2 USDC
     const amount3 = 50_000_000n; // 5 USDC
 
-    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount1, MARCH_2024, false, 101));
-    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount2, MARCH_2024 + 100n, false, 102));
-    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount3, MARCH_2024 + 200n, false, 103));
+    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount1, base, false, 101));
+    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount2, base + 100n, false, 102));
+    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount3, base + 200n, false, 103));
 
     const metrics = await getMetrics(CREATOR_A);
     expect(metrics).not.toBeNull();
@@ -206,14 +211,15 @@ describe('Subscription lifecycle', () => {
   it('1 subscriber renews → active_subscribers still 3, revenue increases', async () => {
     await processEvent(pool, makeCreatorRegistered());
 
+    const base = recentBase();
     const amount = 10_000_000n;
 
-    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, MARCH_2024, false, 101));
-    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount, MARCH_2024 + 100n, false, 102));
-    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount, MARCH_2024 + 200n, false, 103));
+    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, base, false, 101));
+    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount, base + 100n, false, 102));
+    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount, base + 200n, false, 103));
 
     // SUB_1 renews.
-    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, APRIL_2024, true, 104));
+    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, base + 1000n, true, 104));
 
     const metrics = await getMetrics(CREATOR_A);
     expect(metrics!.active_subscribers).toBe(3); // renewal doesn't add a subscriber
@@ -224,15 +230,16 @@ describe('Subscription lifecycle', () => {
   it('1 cancellation → active_subscribers=2, churn=1', async () => {
     await processEvent(pool, makeCreatorRegistered());
 
+    const base = recentBase();
     const amount = 10_000_000n;
-    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, MARCH_2024, false, 101));
-    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount, MARCH_2024 + 100n, false, 102));
-    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount, MARCH_2024 + 200n, false, 103));
+    await processEvent(pool, makePayment(SUB_1, CREATOR_A, amount, base, false, 101));
+    await processEvent(pool, makePayment(SUB_2, CREATOR_A, amount, base + 100n, false, 102));
+    await processEvent(pool, makePayment(SUB_3, CREATOR_A, amount, base + 200n, false, 103));
 
     // SUB_3 cancels after their payment.
     await processEvent(
       pool,
-      makeCancellation(SUB_3, CREATOR_A, MARCH_2024 + 300n, 104)
+      makeCancellation(SUB_3, CREATOR_A, base + 300n, 104)
     );
 
     const metrics = await getMetrics(CREATOR_A);

@@ -33,6 +33,17 @@ use soroban_sdk::{
 /// ~7 days at ~5 seconds per ledger ≈ 120_960 ledgers.
 pub const DEFAULT_COOLDOWN_LEDGERS: u32 = 120_960;
 
+/// Default dispute timeout in ledgers (~14 days at ~5s/ledger).
+/// After this window, any open dispute may be permissionlessly expired via
+/// `expire_dispute` so arbitrator inaction cannot freeze a creator's stake.
+pub const DEFAULT_DISPUTE_TIMEOUT_LEDGERS: u32 = 241_920;
+
+// Soroban TTL constants (~5s/ledger => 17_280 ledgers/day).
+const INSTANCE_TTL_THRESHOLD: u32 = 17_280 * 7;
+const INSTANCE_TTL_BUMP: u32 = 17_280 * 30;
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280 * 30;
+const PERSISTENT_TTL_BUMP: u32 = 17_280 * 180;
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -73,6 +84,12 @@ pub enum ContractError {
 
     /// The stake amount must be greater than zero.
     ZeroStake = 10,
+
+    /// The dispute bond must be non-negative.
+    InvalidBond = 11,
+
+    /// The dispute timeout has not yet elapsed.
+    DisputeNotExpired = 12,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +185,16 @@ pub enum DisputeStatus {
     Resolved(DisputeOutcome),
 }
 
+/// Emitted when an open dispute expires without arbitrator resolution.
+#[contractevent]
+pub struct DisputeExpired {
+    pub dispute_id: u32,
+    pub creator: Address,
+    pub disputer: Address,
+    pub bond_refunded: i128,
+    pub ledger: u32,
+}
+
 /// A dispute record stored on-chain.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +206,8 @@ pub struct Dispute {
     pub evidence_ref: String,
     /// Ledger sequence number when the dispute was opened.
     pub opened_at: u32,
+    /// Anti-griefing bond locked by the disputer when opening this dispute.
+    pub bond_amount: i128,
     pub status: DisputeStatus,
 }
 
@@ -194,6 +223,8 @@ pub struct StakeRecord {
     /// Number of currently open disputes against this creator.
     /// Withdrawal is blocked while this is non-zero.
     pub open_disputes: u32,
+    /// Number of disputes upheld (slashed) against this creator.
+    pub slashed_count: u32,
 }
 
 /// Contract-level configuration, set once at initialisation.
@@ -201,14 +232,21 @@ pub struct StakeRecord {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// The single address authorised to resolve disputes (the arbitrator).
+    /// May be a Soroban multi-sig account.
     pub arbitrator: Address,
     /// Minimum number of ledgers that must pass after staking before a
     /// creator can withdraw, provided there are no open disputes.
     pub cooldown_ledgers: u32,
-    /// Stablecoin / SAC token address used for collateral.
+    /// Stablecoin / SAC token address used for collateral and dispute bonds.
     pub token: Address,
-    /// Recipient address for slashed collateral.
+    /// Recipient address for slashed collateral and rejected dispute bonds.
     pub slash_recipient: Address,
+    /// Required bond (in token base units) deposited by a disputer when
+    /// calling `raise_dispute`. Refunded if upheld; slashed if rejected.
+    pub dispute_bond: i128,
+    /// Ledgers after which an unresolved dispute may be expired via
+    /// `expire_dispute`.
+    pub dispute_timeout_ledgers: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -225,31 +263,40 @@ impl ReputationStake {
     // -----------------------------------------------------------------------
 
     /// Initialise the contract with the designated arbitrator address,
-    /// withdrawal cooldown period, collateral `token`, and `slash_recipient`.
+    /// withdrawal cooldown period, collateral `token`, `slash_recipient`,
+    /// anti-griefing `dispute_bond`, and `dispute_timeout_ledgers`.
     ///
-    /// Must be called exactly once.  Subsequent calls return
+    /// Must be called exactly once. Subsequent calls return
     /// [`ContractError::AlreadyInitialized`].
-    ///
-    /// # Errors
-    ///
-    /// - [`ContractError::AlreadyInitialized`] — contract is already set up.
     pub fn initialize(
         env: Env,
         arbitrator: Address,
         cooldown_ledgers: u32,
         token: Address,
         slash_recipient: Address,
+        dispute_bond: i128,
+        dispute_timeout_ledgers: u32,
     ) -> Result<(), ContractError> {
         if env.storage().instance().has(&DataKey::Config) {
             return Err(ContractError::AlreadyInitialized);
+        }
+        if dispute_bond < 0 {
+            return Err(ContractError::InvalidBond);
         }
         let config = Config {
             arbitrator,
             cooldown_ledgers,
             token,
             slash_recipient,
+            dispute_bond,
+            dispute_timeout_ledgers: if dispute_timeout_ledgers == 0 {
+                DEFAULT_DISPUTE_TIMEOUT_LEDGERS
+            } else {
+                dispute_timeout_ledgers
+            },
         };
         env.storage().instance().set(&DataKey::Config, &config);
+        Self::bump_instance(&env);
         Ok(())
     }
 
@@ -298,10 +345,11 @@ impl ReputationStake {
             amount,
             staked_at: env.ledger().sequence(),
             open_disputes: 0,
+            slashed_count: 0,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::Stake(creator.clone()), &record);
+        let key = DataKey::Stake(creator.clone());
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent(&env, &key);
 
         env.events().publish_event(&StakeDeposited {
             creator,
@@ -392,21 +440,10 @@ impl ReputationStake {
 
     /// Open a dispute against a creator's stake.
     ///
-    /// Anyone (the `disputer`) may raise a dispute by providing an
-    /// `evidence_ref` — a short string referencing off-chain evidence (e.g. an
-    /// IPFS CID, a URL, or a content hash).  Full evidence storage is
-    /// intentionally out of scope for MVP.
-    ///
-    /// The `disputer` address must authorise this call.
-    ///
-    /// Returns the newly assigned `dispute_id`.
-    ///
-    /// Emits [`DisputeOpened`].
-    ///
-    /// # Errors
-    ///
-    /// - [`ContractError::NotInitialized`] — contract not yet set up.
-    /// - [`ContractError::NoStake`] — there is no stake to dispute against.
+    /// The `disputer` must authorise this call and lock `config.dispute_bond`
+    /// (if configured > 0) as an anti-griefing bond. The bond is refunded if
+    /// the dispute is upheld or expires unresolved, and sent to
+    /// `config.slash_recipient` if rejected.
     pub fn raise_dispute(
         env: Env,
         creator: Address,
@@ -416,12 +453,22 @@ impl ReputationStake {
         Self::require_initialized(&env)?;
         disputer.require_auth();
 
+        let config = Self::load_config(&env);
+
         // Guard: creator must have an active stake.
+        let stake_key = DataKey::Stake(creator.clone());
         let mut record: StakeRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Stake(creator.clone()))
+            .get(&stake_key)
             .ok_or(ContractError::NoStake)?;
+
+        // Collect anti-griefing bond from disputer if configured.
+        let bond_amount = config.dispute_bond;
+        if bond_amount > 0 {
+            let token_client = token::Client::new(&env, &config.token);
+            token_client.transfer(&disputer, &env.current_contract_address(), &bond_amount);
+        }
 
         // Assign a new dispute ID.
         let dispute_id: u32 = env
@@ -433,6 +480,7 @@ impl ReputationStake {
         env.storage()
             .instance()
             .set(&DataKey::DisputeCounter, &next_id);
+        Self::bump_instance(&env);
 
         let current = env.ledger().sequence();
 
@@ -442,17 +490,17 @@ impl ReputationStake {
             disputer: disputer.clone(),
             evidence_ref: evidence_ref.clone(),
             opened_at: current,
+            bond_amount,
             status: DisputeStatus::Open,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id), &dispute);
+        let dispute_key = DataKey::Dispute(dispute_id);
+        env.storage().persistent().set(&dispute_key, &dispute);
+        Self::bump_persistent(&env, &dispute_key);
 
         // Increment open dispute count on the stake record.
         record.open_disputes = record.open_disputes.saturating_add(1);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Stake(creator.clone()), &record);
+        env.storage().persistent().set(&stake_key, &record);
+        Self::bump_persistent(&env, &stake_key);
 
         env.events().publish_event(&DisputeOpened {
             dispute_id,
@@ -471,25 +519,12 @@ impl ReputationStake {
 
     /// Resolve a dispute.
     ///
-    /// Only the designated arbitrator may call this function.  `slash = true`
-    /// upholds the dispute and slashes the creator's stake; `slash = false`
-    /// rejects the dispute and leaves the stake intact.
-    ///
-    /// The arbitrator address must authorise this call.
-    ///
-    /// Emits [`DisputeResolved`] and, if the stake is slashed, [`StakeSlashed`].
-    ///
-    /// # Errors
-    ///
-    /// - [`ContractError::NotInitialized`] — contract not yet set up.
-    /// - [`ContractError::NotArbitrator`] — caller is not the arbitrator.
-    /// - [`ContractError::DisputeNotFound`] — the dispute ID is unknown.
-    /// - [`ContractError::DisputeAlreadyResolved`] — dispute already closed.
-    ///
-    /// # TODOs
-    ///
-    /// TODO(payment): when slashing, transfer the staked amount to a designated
-    ///   slash destination address rather than zeroing it out.
+    /// Only the designated arbitrator may call this function.
+    /// - `slash = true`: upholds the dispute, slashes the creator's stake to
+    ///   `slash_recipient`, increments `slashed_count`, and refunds the
+    ///   disputer's bond.
+    /// - `slash = false`: rejects the dispute, preserves the creator's stake,
+    ///   and slashes the disputer's bond to `slash_recipient`.
     pub fn resolve_dispute(
         env: Env,
         dispute_id: u32,
@@ -498,49 +533,62 @@ impl ReputationStake {
         Self::require_initialized(&env)?;
 
         let config = Self::load_config(&env);
-        // Access control: only the arbitrator may resolve.
         config.arbitrator.require_auth();
 
+        let dispute_key = DataKey::Dispute(dispute_id);
         let mut dispute: Dispute = env
             .storage()
             .persistent()
-            .get(&DataKey::Dispute(dispute_id))
+            .get(&dispute_key)
             .ok_or(ContractError::DisputeNotFound)?;
 
-        // Guard: must be open.
         if dispute.status != DisputeStatus::Open {
             return Err(ContractError::DisputeAlreadyResolved);
         }
 
         let current = env.ledger().sequence();
 
-        // Update dispute status.
         dispute.status = if slash {
             DisputeStatus::Resolved(DisputeOutcome::Upheld)
         } else {
             DisputeStatus::Resolved(DisputeOutcome::Rejected)
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id), &dispute);
+        env.storage().persistent().set(&dispute_key, &dispute);
+        Self::bump_persistent(&env, &dispute_key);
 
-        // Decrement open dispute count on the stake record (if it still exists).
+        let token_client = token::Client::new(&env, &config.token);
+
+        // Settle anti-griefing bond.
+        if dispute.bond_amount > 0 {
+            let bond_dest = if slash {
+                &dispute.disputer
+            } else {
+                &config.slash_recipient
+            };
+            token_client.transfer(
+                &env.current_contract_address(),
+                bond_dest,
+                &dispute.bond_amount,
+            );
+        }
+
+        // Update creator stake record (if it still exists).
+        let stake_key = DataKey::Stake(dispute.creator.clone());
         if let Some(mut record) = env
             .storage()
             .persistent()
-            .get::<DataKey, StakeRecord>(&DataKey::Stake(dispute.creator.clone()))
+            .get::<DataKey, StakeRecord>(&stake_key)
         {
             record.open_disputes = record.open_disputes.saturating_sub(1);
 
             if slash {
                 let slashed_amount = record.amount;
                 record.amount = 0;
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::Stake(dispute.creator.clone()), &record);
+                record.slashed_count = record.slashed_count.saturating_add(1);
+                env.storage().persistent().set(&stake_key, &record);
+                Self::bump_persistent(&env, &stake_key);
 
                 if slashed_amount > 0 {
-                    let token_client = token::Client::new(&env, &config.token);
                     token_client.transfer(
                         &env.current_contract_address(),
                         &config.slash_recipient,
@@ -554,9 +602,8 @@ impl ReputationStake {
                     ledger: current,
                 });
             } else {
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::Stake(dispute.creator.clone()), &record);
+                env.storage().persistent().set(&stake_key, &record);
+                Self::bump_persistent(&env, &stake_key);
             }
         }
 
@@ -568,6 +615,79 @@ impl ReputationStake {
         });
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // expire_dispute
+    // -----------------------------------------------------------------------
+
+    /// Permissionlessly expire an unresolved dispute once
+    /// `config.dispute_timeout_ledgers` have elapsed since `opened_at`.
+    /// Unblocks the creator's withdrawal and refunds the disputer's bond so
+    /// arbitrator inaction cannot lock funds indefinitely.
+    pub fn expire_dispute(env: Env, dispute_id: u32) -> Result<(), ContractError> {
+        Self::require_initialized(&env)?;
+        let config = Self::load_config(&env);
+
+        let dispute_key = DataKey::Dispute(dispute_id);
+        let mut dispute: Dispute = env
+            .storage()
+            .persistent()
+            .get(&dispute_key)
+            .ok_or(ContractError::DisputeNotFound)?;
+
+        if dispute.status != DisputeStatus::Open {
+            return Err(ContractError::DisputeAlreadyResolved);
+        }
+
+        let current = env.ledger().sequence();
+        if current < dispute.opened_at.saturating_add(config.dispute_timeout_ledgers) {
+            return Err(ContractError::DisputeNotExpired);
+        }
+
+        dispute.status = DisputeStatus::Resolved(DisputeOutcome::Rejected);
+        env.storage().persistent().set(&dispute_key, &dispute);
+        Self::bump_persistent(&env, &dispute_key);
+
+        if dispute.bond_amount > 0 {
+            let token_client = token::Client::new(&env, &config.token);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &dispute.disputer,
+                &dispute.bond_amount,
+            );
+        }
+
+        let stake_key = DataKey::Stake(dispute.creator.clone());
+        if let Some(mut record) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, StakeRecord>(&stake_key)
+        {
+            record.open_disputes = record.open_disputes.saturating_sub(1);
+            env.storage().persistent().set(&stake_key, &record);
+            Self::bump_persistent(&env, &stake_key);
+        }
+
+        env.events().publish_event(&DisputeExpired {
+            dispute_id,
+            creator: dispute.creator,
+            disputer: dispute.disputer,
+            bond_refunded: dispute.bond_amount,
+            ledger: current,
+        });
+
+        Ok(())
+    }
+
+    /// Return `true` if the creator has ever had a stake dispute upheld/slashed.
+    /// Used by `SponsorshipEscrow` for cross-contract trust checks.
+    pub fn is_slashed(env: Env, creator: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, StakeRecord>(&DataKey::Stake(creator))
+            .map(|r| r.slashed_count > 0)
+            .unwrap_or(false)
     }
 
     // -----------------------------------------------------------------------
@@ -612,10 +732,25 @@ impl ReputationStake {
     }
 
     fn load_config(env: &Env) -> Config {
-        env.storage()
+        let cfg = env
+            .storage()
             .instance()
             .get(&DataKey::Config)
-            .expect("contract not initialized")
+            .expect("contract not initialized");
+        Self::bump_instance(env);
+        cfg
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
+    }
+
+    fn bump_persistent(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
     }
 }
 

@@ -34,6 +34,18 @@ pub trait SubscriptionRegistryInterface {
     fn get_creator_stats(env: Env, creator: Address) -> CreatorStats;
 }
 
+/// Optional cross-contract interface to ReputationStake.
+#[contractclient(name = "ReputationStakeClient")]
+pub trait ReputationStakeInterface {
+    fn is_slashed(env: Env, creator: Address) -> bool;
+}
+
+// Soroban TTL constants (~5s/ledger => 17_280 ledgers/day).
+const INSTANCE_TTL_THRESHOLD: u32 = 17_280 * 7;
+const INSTANCE_TTL_BUMP: u32 = 17_280 * 30;
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280 * 30;
+const PERSISTENT_TTL_BUMP: u32 = 17_280 * 180;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -49,6 +61,7 @@ pub enum ContractError {
     DeadlinePassed = 6,
     DeadlineNotReached = 7,
     MilestoneNotMet = 8,
+    CreatorSlashed = 9,
 }
 
 // ---------------------------------------------------------------------------
@@ -78,10 +91,18 @@ pub struct Campaign {
     pub creator: Address,
     pub token: Address,
     pub amount: i128,
+    /// Required *net-new* active subscribers above `baseline_active_subscribers`.
     pub target_active_subscribers: u32,
+    /// Required *net-new* revenue above `baseline_lifetime_revenue`.
     pub target_lifetime_revenue: i128,
+    /// Creator stats snapshot taken when the campaign was created.
+    pub baseline_active_subscribers: u32,
+    pub baseline_lifetime_revenue: i128,
     pub deadline_ledger: u32,
     pub registry: Address,
+    /// Optional ReputationStake contract address. If set, `claim` is blocked
+    /// when `is_slashed(creator)` returns `true`.
+    pub reputation_stake: Option<Address>,
     pub status: CampaignStatus,
 }
 
@@ -126,6 +147,10 @@ pub struct SponsorshipEscrow;
 #[contractimpl]
 impl SponsorshipEscrow {
     /// Fund a new milestone-based sponsorship campaign in escrow.
+    ///
+    /// Snapshots the creator's current `SubscriptionRegistry` stats as the
+    /// baseline so milestones measure **incremental growth** during the
+    /// campaign window rather than pre-existing lifetime totals.
     #[allow(clippy::too_many_arguments)]
     pub fn create_campaign(
         env: Env,
@@ -137,6 +162,7 @@ impl SponsorshipEscrow {
         target_lifetime_revenue: i128,
         deadline_ledger: u32,
         registry: Address,
+        reputation_stake: Option<Address>,
     ) -> Result<u32, ContractError> {
         brand.require_auth();
 
@@ -150,6 +176,11 @@ impl SponsorshipEscrow {
             return Err(ContractError::InvalidTarget);
         }
 
+        // Snapshot baseline stats from SubscriptionRegistry so targets
+        // represent real new growth earned during this campaign.
+        let registry_client = SubscriptionRegistryClient::new(&env, &registry);
+        let baseline = registry_client.get_creator_stats(&creator);
+
         // Lock funds from brand into the escrow contract.
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&brand, &env.current_contract_address(), &amount);
@@ -162,6 +193,9 @@ impl SponsorshipEscrow {
         env.storage()
             .instance()
             .set(&DataKey::CampaignCounter, &campaign_id.saturating_add(1));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
 
         let campaign = Campaign {
             id: campaign_id,
@@ -171,14 +205,19 @@ impl SponsorshipEscrow {
             amount,
             target_active_subscribers,
             target_lifetime_revenue,
+            baseline_active_subscribers: baseline.active_subscribers,
+            baseline_lifetime_revenue: baseline.lifetime_revenue,
             deadline_ledger,
             registry,
+            reputation_stake,
             status: CampaignStatus::Active,
         };
 
+        let key = DataKey::Campaign(campaign_id);
+        env.storage().persistent().set(&key, &campaign);
         env.storage()
             .persistent()
-            .set(&DataKey::Campaign(campaign_id), &campaign);
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
 
         env.events().publish_event(&CampaignCreated {
             campaign_id,
@@ -193,13 +232,15 @@ impl SponsorshipEscrow {
         Ok(campaign_id)
     }
 
-    /// Claim the escrowed sponsorship payout once the creator's on-chain
-    /// `SubscriptionRegistry` stats satisfy the campaign milestones.
+    /// Claim the escrowed sponsorship payout once the creator's **incremental**
+    /// on-chain `SubscriptionRegistry` growth since campaign creation satisfies
+    /// the milestones (and the creator is not slashed in `ReputationStake`).
     pub fn claim(env: Env, campaign_id: u32) -> Result<(), ContractError> {
+        let key = DataKey::Campaign(campaign_id);
         let mut campaign: Campaign = env
             .storage()
             .persistent()
-            .get(&DataKey::Campaign(campaign_id))
+            .get(&key)
             .ok_or(ContractError::CampaignNotFound)?;
 
         campaign.creator.require_auth();
@@ -213,19 +254,35 @@ impl SponsorshipEscrow {
             return Err(ContractError::DeadlinePassed);
         }
 
+        // Block claim if ReputationStake reports the creator has been slashed.
+        if let Some(ref rep_addr) = campaign.reputation_stake {
+            let rep_client = ReputationStakeClient::new(&env, rep_addr);
+            if rep_client.is_slashed(&campaign.creator) {
+                return Err(ContractError::CreatorSlashed);
+            }
+        }
+
         let registry_client = SubscriptionRegistryClient::new(&env, &campaign.registry);
         let stats = registry_client.get_creator_stats(&campaign.creator);
 
-        if stats.active_subscribers < campaign.target_active_subscribers
-            || stats.lifetime_revenue < campaign.target_lifetime_revenue
+        let delta_subs = stats
+            .active_subscribers
+            .saturating_sub(campaign.baseline_active_subscribers);
+        let delta_rev = stats
+            .lifetime_revenue
+            .saturating_sub(campaign.baseline_lifetime_revenue);
+
+        if delta_subs < campaign.target_active_subscribers
+            || delta_rev < campaign.target_lifetime_revenue
         {
             return Err(ContractError::MilestoneNotMet);
         }
 
         campaign.status = CampaignStatus::Claimed;
+        env.storage().persistent().set(&key, &campaign);
         env.storage()
             .persistent()
-            .set(&DataKey::Campaign(campaign_id), &campaign);
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
 
         let token_client = token::Client::new(&env, &campaign.token);
         token_client.transfer(
@@ -247,10 +304,11 @@ impl SponsorshipEscrow {
     /// Refund the escrowed payout to the brand after `deadline_ledger` has
     /// passed without the creator claiming.
     pub fn refund(env: Env, campaign_id: u32) -> Result<(), ContractError> {
+        let key = DataKey::Campaign(campaign_id);
         let mut campaign: Campaign = env
             .storage()
             .persistent()
-            .get(&DataKey::Campaign(campaign_id))
+            .get(&key)
             .ok_or(ContractError::CampaignNotFound)?;
 
         campaign.brand.require_auth();
@@ -265,9 +323,10 @@ impl SponsorshipEscrow {
         }
 
         campaign.status = CampaignStatus::Refunded;
+        env.storage().persistent().set(&key, &campaign);
         env.storage()
             .persistent()
-            .set(&DataKey::Campaign(campaign_id), &campaign);
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
 
         let token_client = token::Client::new(&env, &campaign.token);
         token_client.transfer(

@@ -665,3 +665,54 @@ fn test_initialize_errors_and_views() {
     client.register_creator(&creator, &make_tiers(&env));
     assert_eq!(client.get_tiers(&creator).len(), 2);
 }
+
+#[test]
+fn test_subscription_expiry_and_resubscribe() {
+    let cooldown = 2_505_600_u64; // 29 days -> 31 day active window
+    let (env, contract_id, token_id) = setup_with_cooldown(cooldown);
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+
+    mint_token(&env, &token_id, &subscriber, 50_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+
+    env.ledger().set_timestamp(1_000_000);
+    client.subscribe(&subscriber, &creator, &1);
+    assert!(client.is_subscription_active(&subscriber, &creator));
+
+    // Advance past 31-day expiry window.
+    env.ledger()
+        .set_timestamp(1_000_000 + cooldown + crate::RENEWAL_GRACE_SECS + 1);
+    assert!(!client.is_subscription_active(&subscriber, &creator));
+
+    // Subscriber can re-subscribe once lapsed without double-counting active_subscribers.
+    client.subscribe(&subscriber, &creator, &1);
+    assert!(client.is_subscription_active(&subscriber, &creator));
+    let stats = client.get_creator_stats(&creator);
+    assert_eq!(stats.active_subscribers, 1);
+    assert_eq!(stats.lifetime_revenue, 10_000_000);
+}
+
+#[test]
+fn test_payment_history_is_bounded() {
+    let (env, contract_id, token_id) = setup();
+    let client = SubscriptionRegistryClient::new(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+
+    mint_token(&env, &token_id, &subscriber, 500_000_000);
+    client.register_creator(&creator, &make_tiers(&env));
+    client.subscribe(&subscriber, &creator, &1);
+    for _ in 0..30 {
+        client.renew(&subscriber, &creator);
+    }
+
+    let history = client.get_subscriber_history(&subscriber, &creator);
+    assert_eq!(history.len(), crate::MAX_STORED_HISTORY);
+    // Revenue still reflects all 31 payments.
+    assert_eq!(
+        client.get_creator_stats(&creator).lifetime_revenue,
+        31 * 5_000_000
+    );
+}

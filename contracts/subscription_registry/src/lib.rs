@@ -33,6 +33,24 @@ use soroban_sdk::{
 /// (subscriber, creator) pair (~29 days).
 pub const DEFAULT_RENEWAL_COOLDOWN_SECS: u64 = 2_505_600;
 
+/// Default active period for a subscription (~31 days).
+pub const DEFAULT_SUBSCRIPTION_PERIOD_SECS: u64 = 2_678_400;
+
+/// Grace window added on top of a non-zero renewal cooldown to derive the
+/// subscription active period (2 days).
+pub const RENEWAL_GRACE_SECS: u64 = 172_800;
+
+/// Maximum number of payment records retained per (subscriber, creator) pair
+/// in on-chain persistent storage. The complete unbounded history is emitted
+/// via `PaymentRecorded` events for off-chain indexers.
+pub const MAX_STORED_HISTORY: u32 = 24;
+
+// Soroban TTL constants (~5s/ledger => 17_280 ledgers/day).
+const INSTANCE_TTL_THRESHOLD: u32 = 17_280 * 7;   // 7 days
+const INSTANCE_TTL_BUMP: u32 = 17_280 * 30;       // 30 days
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280 * 30; // 30 days
+const PERSISTENT_TTL_BUMP: u32 = 17_280 * 180;     // 180 days
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -96,6 +114,9 @@ pub enum DataKey {
     /// Active subscription flag per (subscriber, creator).
     /// `true` when the subscriber has an active (non-cancelled) subscription.
     ActiveSub(Address, Address),
+    /// Expiration timestamp (Unix seconds) for a (subscriber, creator) pair.
+    /// Subscriptions older than this timestamp are treated as lapsed.
+    SubExpiresAt(Address, Address),
 }
 
 /// Contract-level configuration stored in instance storage.
@@ -229,6 +250,7 @@ impl SubscriptionRegistry {
             renewal_cooldown_secs,
         };
         env.storage().instance().set(&DataKey::Config, &config);
+        Self::bump_instance(&env);
         Ok(())
     }
 
@@ -328,27 +350,36 @@ impl SubscriptionRegistry {
         subscriber.require_auth();
 
         let config = Self::load_config(&env)?;
+        let period_secs = Self::subscription_period_secs(&config);
 
         // Guard: creator must be registered.
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Tiers(creator.clone()))
-        {
+        let tiers_key = DataKey::Tiers(creator.clone());
+        if !env.storage().persistent().has(&tiers_key) {
             return Err(ContractError::CreatorNotFound);
         }
+        Self::bump_persistent(&env, &tiers_key);
 
         // Guard: tier must exist and retrieve its price.
         let amount = Self::tier_price(&env, &creator, tier_id)
             .ok_or(ContractError::TierNotFound)?;
 
-        // Guard: no duplicate active subscription.
+        let timestamp = env.ledger().timestamp();
+        let active_key = DataKey::ActiveSub(subscriber.clone(), creator.clone());
+        let expires_key = DataKey::SubExpiresAt(subscriber.clone(), creator.clone());
+
+        // Guard: no duplicate *currently active & unexpired* subscription.
         let already_active: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .get(&active_key)
             .unwrap_or(false);
-        if already_active {
+        let prev_expires_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&expires_key)
+            .unwrap_or(0u64);
+        let was_live = already_active && (prev_expires_at == 0 || timestamp <= prev_expires_at);
+        if was_live {
             return Err(ContractError::AlreadySubscribed);
         }
 
@@ -356,15 +387,14 @@ impl SubscriptionRegistry {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&subscriber, &creator, &amount);
 
-        let timestamp = env.ledger().timestamp();
+        // Mark subscription as active with an explicit expiry timestamp.
+        let new_expires_at = timestamp.saturating_add(period_secs);
+        env.storage().persistent().set(&active_key, &true);
+        env.storage().persistent().set(&expires_key, &new_expires_at);
+        Self::bump_persistent(&env, &active_key);
+        Self::bump_persistent(&env, &expires_key);
 
-        // Mark subscription as active.
-        env.storage().persistent().set(
-            &DataKey::ActiveSub(subscriber.clone(), creator.clone()),
-            &true,
-        );
-
-        // Record payment event in subscriber history.
+        // Record payment event in bounded subscriber history.
         let event = PaymentEvent {
             subscriber: subscriber.clone(),
             creator: creator.clone(),
@@ -375,12 +405,18 @@ impl SubscriptionRegistry {
         Self::append_payment_event(&env, &subscriber, &creator, event);
 
         // Update creator aggregate stats.
+        // Only increment active_subscribers if the previous record wasn't
+        // already counted (i.e. new subscriber or previously cancelled).
+        // If a lapsed subscriber re-subscribes without calling cancel first,
+        // they remain counted once.
         let mut stats = Self::load_or_default_stats(&env, &creator);
-        stats.active_subscribers = stats.active_subscribers.saturating_add(1);
+        if !already_active {
+            stats.active_subscribers = stats.active_subscribers.saturating_add(1);
+        }
         stats.lifetime_revenue = stats.lifetime_revenue.saturating_add(amount);
-        env.storage()
-            .persistent()
-            .set(&DataKey::CreatorStats(creator.clone()), &stats);
+        let stats_key = DataKey::CreatorStats(creator.clone());
+        env.storage().persistent().set(&stats_key, &stats);
+        Self::bump_persistent(&env, &stats_key);
 
         // Emit on-chain event (README: subscriber, creator, amount, timestamp,
         // is_renewal).
@@ -429,6 +465,7 @@ impl SubscriptionRegistry {
         subscriber.require_auth();
 
         let config = Self::load_config(&env)?;
+        let period_secs = Self::subscription_period_secs(&config);
 
         // Derive renewal amount from the subscriber's most recent payment.
         let history = Self::load_history(&env, &subscriber, &creator);
@@ -436,10 +473,11 @@ impl SubscriptionRegistry {
             return Err(ContractError::NoSubscriptionToRenew);
         }
 
+        let active_key = DataKey::ActiveSub(subscriber.clone(), creator.clone());
         let is_active: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .get(&active_key)
             .unwrap_or(false);
         if !is_active {
             return Err(ContractError::SubscriptionNotActive);
@@ -457,6 +495,13 @@ impl SubscriptionRegistry {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&subscriber, &creator, &amount);
 
+        // Extend subscription expiry window.
+        let expires_key = DataKey::SubExpiresAt(subscriber.clone(), creator.clone());
+        let new_expires_at = timestamp.saturating_add(period_secs);
+        env.storage().persistent().set(&expires_key, &new_expires_at);
+        Self::bump_persistent(&env, &active_key);
+        Self::bump_persistent(&env, &expires_key);
+
         let event = PaymentEvent {
             subscriber: subscriber.clone(),
             creator: creator.clone(),
@@ -469,9 +514,9 @@ impl SubscriptionRegistry {
         // Only update revenue; active count stays the same.
         let mut stats = Self::load_or_default_stats(&env, &creator);
         stats.lifetime_revenue = stats.lifetime_revenue.saturating_add(amount);
-        env.storage()
-            .persistent()
-            .set(&DataKey::CreatorStats(creator.clone()), &stats);
+        let stats_key = DataKey::CreatorStats(creator.clone());
+        env.storage().persistent().set(&stats_key, &stats);
+        Self::bump_persistent(&env, &stats_key);
 
         env.events().publish_event(&PaymentRecorded {
             subscriber,
@@ -503,25 +548,26 @@ impl SubscriptionRegistry {
         // Access control: only the subscriber themselves may cancel.
         subscriber.require_auth();
 
+        let active_key = DataKey::ActiveSub(subscriber.clone(), creator.clone());
+        let expires_key = DataKey::SubExpiresAt(subscriber.clone(), creator.clone());
         let was_active: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .get(&active_key)
             .unwrap_or(false);
 
-        // Clear active-subscription flag.
-        env.storage().persistent().set(
-            &DataKey::ActiveSub(subscriber.clone(), creator.clone()),
-            &false,
-        );
+        // Clear active-subscription flag and expiry.
+        env.storage().persistent().set(&active_key, &false);
+        env.storage().persistent().remove(&expires_key);
+        Self::bump_persistent(&env, &active_key);
 
         if was_active {
             let mut stats = Self::load_or_default_stats(&env, &creator);
             stats.active_subscribers = stats.active_subscribers.saturating_sub(1);
             stats.churn_events = stats.churn_events.saturating_add(1);
-            env.storage()
-                .persistent()
-                .set(&DataKey::CreatorStats(creator.clone()), &stats);
+            let stats_key = DataKey::CreatorStats(creator.clone());
+            env.storage().persistent().set(&stats_key, &stats);
+            Self::bump_persistent(&env, &stats_key);
         }
 
         env.events().publish_event(&SubscriptionCancelled {
@@ -538,6 +584,29 @@ impl SubscriptionRegistry {
     /// Return the configured payment token address.
     pub fn get_token(env: Env) -> Result<Address, ContractError> {
         Ok(Self::load_config(&env)?.token)
+    }
+
+    /// Return `true` when `(subscriber, creator)` has an active AND unexpired
+    /// subscription as of the current ledger timestamp.
+    pub fn is_subscription_active(
+        env: Env,
+        subscriber: Address,
+        creator: Address,
+    ) -> bool {
+        let active: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveSub(subscriber.clone(), creator.clone()))
+            .unwrap_or(false);
+        if !active {
+            return false;
+        }
+        let expires_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SubExpiresAt(subscriber, creator))
+            .unwrap_or(0u64);
+        expires_at == 0 || env.ledger().timestamp() <= expires_at
     }
 
     /// Return the registered tiers for a creator (empty if unregistered).
@@ -581,10 +650,35 @@ impl SubscriptionRegistry {
     // -----------------------------------------------------------------------
 
     fn load_config(env: &Env) -> Result<RegistryConfig, ContractError> {
-        env.storage()
+        let cfg = env
+            .storage()
             .instance()
             .get(&DataKey::Config)
-            .ok_or(ContractError::NotInitialized)
+            .ok_or(ContractError::NotInitialized)?;
+        Self::bump_instance(env);
+        Ok(cfg)
+    }
+
+    fn subscription_period_secs(config: &RegistryConfig) -> u64 {
+        if config.renewal_cooldown_secs > 0 {
+            config
+                .renewal_cooldown_secs
+                .saturating_add(RENEWAL_GRACE_SECS)
+        } else {
+            DEFAULT_SUBSCRIPTION_PERIOD_SECS
+        }
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
+    }
+
+    fn bump_persistent(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_BUMP);
     }
 
     fn load_or_default_stats(env: &Env, creator: &Address) -> CreatorStats {
@@ -620,10 +714,12 @@ impl SubscriptionRegistry {
     ) {
         let mut history = Self::load_history(env, subscriber, creator);
         history.push_back(event);
-        env.storage().persistent().set(
-            &DataKey::PaymentHistory(subscriber.clone(), creator.clone()),
-            &history,
-        );
+        while history.len() > MAX_STORED_HISTORY {
+            history.remove(0);
+        }
+        let key = DataKey::PaymentHistory(subscriber.clone(), creator.clone());
+        env.storage().persistent().set(&key, &history);
+        Self::bump_persistent(env, &key);
     }
 
     /// Look up the price for a given `tier_id`.

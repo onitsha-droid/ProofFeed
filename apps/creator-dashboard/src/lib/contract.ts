@@ -33,6 +33,7 @@ import { StellarWalletsKit } from '@creit.tech/stellar-wallets-kit';
 const RPC_URL =
   import.meta.env.VITE_SOROBAN_RPC_URL ?? 'https://soroban-testnet.stellar.org';
 const CONTRACT_ID = import.meta.env.VITE_CONTRACT_ID as string;
+const ESCROW_CONTRACT_ID = import.meta.env.VITE_ESCROW_CONTRACT_ID as string | undefined;
 const NETWORK_PASSPHRASE =
   import.meta.env.VITE_NETWORK_PASSPHRASE ??
   Networks.TESTNET;
@@ -236,4 +237,51 @@ export async function getCreatorTiers(creatorAddress: string): Promise<Tier[]> {
     name: String(t.name),
     price: BigInt(t.price),
   }));
+}
+
+/**
+ * Claim an escrowed SponsorshipEscrow campaign payout once the creator's
+ * incremental on-chain growth meets the campaign's milestones.
+ */
+export async function claimSponsorshipCampaign(
+  kit: StellarWalletsKit,
+  creatorAddress: string,
+  campaignId: number
+): Promise<string> {
+  if (!ESCROW_CONTRACT_ID) {
+    throw new Error('VITE_ESCROW_CONTRACT_ID is not set in environment.');
+  }
+
+  const server = new SorobanRpc.Server(RPC_URL, {
+    allowHttp: RPC_URL.startsWith('http://'),
+  });
+  const escrow = new Contract(ESCROW_CONTRACT_ID);
+  const account = await server.getAccount(creatorAddress);
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      escrow.call('claim', nativeToScVal(campaignId, { type: 'u32' }))
+    )
+    .setTimeout(30)
+    .build();
+
+  const simResult = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(simResult)) {
+    throw new Error(`Claim simulation failed: ${simResult.error}`);
+  }
+
+  const preparedTx = SorobanRpc.assembleTransaction(tx, simResult).build();
+  const { signedTxXdr } = await kit.signTransaction(preparedTx.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+  });
+
+  const signedTx = new Transaction(signedTxXdr, NETWORK_PASSPHRASE);
+  const sent = await server.sendTransaction(signedTx);
+  if (sent.status === 'ERROR') {
+    throw new Error('Claim transaction rejected by RPC.');
+  }
+  return sent.hash;
 }

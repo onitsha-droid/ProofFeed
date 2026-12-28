@@ -12,6 +12,7 @@ import { Link } from 'react-router-dom';
 import { useWalletContext, useRegistration } from '../App';
 import { useCreatorMetrics } from '../hooks/useCreatorMetrics';
 import AnchorOfframp from '../components/AnchorOfframp';
+import EscrowClaimPanel from '../components/EscrowClaimPanel';
 
 const INDEXER_URL =
   (import.meta.env.VITE_INDEXER_URL ?? 'http://localhost:3001').replace(/\/+$/, '');
@@ -486,6 +487,9 @@ export default function StatsPage(): React.ReactElement {
             </>
           )}
         </div>
+
+        {/* ---- SponsorshipEscrow Claim Panel ---- */}
+        <EscrowClaimPanel />
 
         {/* ---- SEP-24 Anchor Local Currency Off-Ramp ---- */}
         <AnchorOfframp />

@@ -4,6 +4,7 @@ import { useCreatorReport } from '../hooks/useCreatorReport';
 import { MetricCard } from '../components/MetricCard';
 import { EntropyBar } from '../components/EntropyBar';
 import { RetentionTable } from '../components/RetentionTable';
+import { EscrowCampaignPanel } from '../components/EscrowCampaignPanel';
 
 const ENTROPY_DISCLAIMER =
   'This score reflects statistical irregularity in payment timing and amounts. A higher score ' +
@@ -329,6 +330,9 @@ export function ReportPage() {
             {badgeUrl}
           </p>
         </section>
+
+        {/* ── SponsorshipEscrow Campaign Panel ── */}
+        <EscrowCampaignPanel creatorAddress={creatorAddress} />
 
         {/* ── Privacy note ── */}
         <p

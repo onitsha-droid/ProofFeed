@@ -11,6 +11,10 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useWalletContext, useRegistration } from '../App';
 import { useCreatorMetrics } from '../hooks/useCreatorMetrics';
+import AnchorOfframp from '../components/AnchorOfframp';
+
+const INDEXER_URL =
+  (import.meta.env.VITE_INDEXER_URL ?? 'http://localhost:3001').replace(/\/+$/, '');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -452,16 +456,39 @@ export default function StatsPage(): React.ReactElement {
             </button>
           </div>
           {address && (
-            <p style={{ marginTop: '0.75rem', fontSize: '0.8rem', color: 'var(--color-muted)' }}>
-              <Link
-                to={`/badge/${address}`}
-                style={{ color: 'var(--color-accent)' }}
-              >
-                Preview badge redirect →
-              </Link>
-            </p>
+            <>
+              <p style={{ marginTop: '0.75rem', fontSize: '0.8rem', color: 'var(--color-muted)' }}>
+                <Link
+                  to={`/badge/${address}`}
+                  style={{ color: 'var(--color-accent)' }}
+                >
+                  Preview badge redirect →
+                </Link>
+              </p>
+              <div style={{ marginTop: '1rem' }}>
+                <div style={{ fontSize: '0.75rem', color: 'var(--color-muted)', marginBottom: '0.35rem' }}>
+                  Embeddable Live SVG Badge (README / Notion / Portfolio)
+                </div>
+                <pre
+                  style={{
+                    fontSize: '0.72rem',
+                    overflowX: 'auto',
+                    background: 'var(--color-bg)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius)',
+                    padding: '0.6rem 0.75rem',
+                    color: 'var(--color-text)',
+                  }}
+                >
+                  {`![ProofFeed Verified](${INDEXER_URL}/api/creators/${address}/badge.svg)`}
+                </pre>
+              </div>
+            </>
           )}
         </div>
+
+        {/* ---- SEP-24 Anchor Local Currency Off-Ramp ---- */}
+        <AnchorOfframp />
       </div>
     </main>
   );

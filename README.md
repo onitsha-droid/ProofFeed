@@ -212,11 +212,11 @@ Full on-chain transparency creates tension with subscriber privacy. ProofFeed's 
 - [x] `SubscriptionRegistry` contract (SAC settlement, expiry, cooldown, bounded history, TTLs)
 - [x] Creator dashboard: onboarding, tier setup, self-view of verified stats
 - [x] Brand dashboard: lookup by contract address, auto-generated proof-of-audience report
-- [x] Shareable, live-resolving verification badge & `/api/creators/:address/verify` receipt API
+- [x] Shareable, live-resolving verification badge, `/api/creators/:address/verify`, `badge.svg` & `embed.js` widget
 - [x] Sybil-aware payment entropy, concentration risk & trust-tier scoring engine
 - [x] `ReputationStake` contract (SAC collateral, dispute bond, dispute expiry, `is_slashed`)
 - [x] `SponsorshipEscrow` contract (delta milestone snapshots, cross-contract `is_slashed` guard, refunds)
-- [ ] Multi-currency / SEP-24 anchor off-ramp integration for regional stablecoin rails
+- [x] SEP-10 + SEP-24 anchor off-ramp flow in creator dashboard (`testanchor.stellar.org` default, configurable for any anchor)
 - [ ] SEP-10 / anchor-backed wallet trust attestations
 - [ ] Zero-knowledge aggregate proofs (research phase)
 

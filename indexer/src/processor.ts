@@ -13,6 +13,7 @@ import { Pool } from 'pg';
 import {
   SorobanEvent,
   isCreatorRegisteredEvent,
+  isDisputeExpiredEvent,
   isDisputeOpenedEvent,
   isDisputeResolvedEvent,
   isPaymentRecordedEvent,
@@ -89,6 +90,7 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
     else if (isStakeDepositedEvent(event)) eventType = 'StakeDeposited';
     else if (isStakeWithdrawnEvent(event)) eventType = 'StakeWithdrawn';
     else if (isDisputeOpenedEvent(event)) eventType = 'DisputeOpened';
+    else if (isDisputeExpiredEvent(event)) eventType = 'DisputeExpired';
     else eventType = 'DisputeResolved';
 
     const insertRawResult = await client.query(
@@ -192,6 +194,17 @@ export async function processEvent(pool: Pool, event: SorobanEvent): Promise<voi
         ON CONFLICT (creator_address) DO UPDATE SET
           open_disputes = creator_reputation.open_disputes + 1,
           total_disputes = creator_reputation.total_disputes + 1,
+          updated_at = NOW()
+        `,
+        [event.creator]
+      );
+    } else if (isDisputeExpiredEvent(event)) {
+      await client.query(
+        `
+        INSERT INTO creator_reputation (creator_address, open_disputes, updated_at)
+        VALUES ($1, 0, NOW())
+        ON CONFLICT (creator_address) DO UPDATE SET
+          open_disputes = GREATEST(0, creator_reputation.open_disputes - 1),
           updated_at = NOW()
         `,
         [event.creator]

@@ -18,6 +18,78 @@ import { PaymentRow } from './types';
 // computeEntropyScore
 // ---------------------------------------------------------------------------
 
+/** Default active window for a subscription (~31 days in seconds). */
+export const DEFAULT_SUBSCRIPTION_PERIOD_SECS = 2_678_400;
+
+export type TrustTier = 'high' | 'medium' | 'low' | 'insufficient_data';
+
+export interface TrustSignals {
+  entropyScore: number;
+  uniquePayers: number;
+  topPayerShare: number;
+  trustTier: TrustTier;
+}
+
+/**
+ * Computes rich anti-sybil / concentration signals alongside the composite
+ * Payment Entropy Score.
+ *
+ * Flags:
+ *  - `uniquePayers`: distinct subscriber wallets across payments
+ *  - `topPayerShare`: fraction of total volume coming from the single largest
+ *    payer (0–1). High concentration (>0.5) signals whale/wash-trading risk.
+ *  - `trustTier`: coarse human-readable bucket (`high` / `medium` / `low` /
+ *    `insufficient_data`) for dashboards and downstream integrators.
+ */
+export function computeTrustSignals(payments: PaymentRow[]): TrustSignals {
+  const entropyScore = computeEntropyScore(payments);
+  if (payments.length < 2) {
+    const uniquePayers = new Set(payments.map((p) => p.subscriber_address)).size;
+    return {
+      entropyScore,
+      uniquePayers,
+      topPayerShare: payments.length === 1 ? 1 : 0,
+      trustTier: 'insufficient_data',
+    };
+  }
+
+  const volumeByPayer = new Map<string, bigint>();
+  let totalVolume = 0n;
+  for (const p of payments) {
+    const amt = BigInt(p.amount_stroops);
+    volumeByPayer.set(
+      p.subscriber_address,
+      (volumeByPayer.get(p.subscriber_address) ?? 0n) + amt
+    );
+    totalVolume += amt;
+  }
+
+  let maxPayerVol = 0n;
+  for (const v of volumeByPayer.values()) {
+    if (v > maxPayerVol) maxPayerVol = v;
+  }
+
+  const uniquePayers = volumeByPayer.size;
+  const topPayerShare =
+    totalVolume > 0n ? Number(maxPayerVol) / Number(totalVolume) : 0;
+
+  let trustTier: TrustTier;
+  if (entropyScore >= 0.6 && uniquePayers >= 3 && topPayerShare <= 0.5) {
+    trustTier = 'high';
+  } else if (entropyScore >= 0.35 && uniquePayers >= 2 && topPayerShare <= 0.75) {
+    trustTier = 'medium';
+  } else {
+    trustTier = 'low';
+  }
+
+  return {
+    entropyScore,
+    uniquePayers,
+    topPayerShare,
+    trustTier,
+  };
+}
+
 /**
  * Payment Entropy Score (MVP)
  *
@@ -146,16 +218,24 @@ export async function computeCreatorMetrics(
   const churnEvents = parseInt(churnResult.rows[0].count, 10);
 
   // Active subscribers:
-  // A subscriber is active if they appear in payment_events but NOT in
-  // subscription_cancellations (for this creator) after their last payment.
+  // A subscriber is active if:
+  //   1. They made a payment within the active subscription window
+  //      (default 31 days; configurable via SUBSCRIPTION_PERIOD_SECS), AND
+  //   2. They have no cancellation event on or after that payment.
   //
-  // Query: subscribers whose latest payment_timestamp is AFTER their latest
-  // cancel_timestamp (or who have no cancellation row at all).
+  // This prevents lapsed subscribers who never called cancel() from inflating
+  // verified active_subscribers counts.
+  const periodSecs = Number(
+    process.env.SUBSCRIPTION_PERIOD_SECS ?? DEFAULT_SUBSCRIPTION_PERIOD_SECS
+  );
+  const cutoffUnix = Math.floor(Date.now() / 1000) - periodSecs;
+
   const activeResult = await pool.query<{ count: string }>(
     `
     SELECT COUNT(DISTINCT pe.subscriber_address) AS count
     FROM payment_events pe
     WHERE pe.creator_address = $1
+      AND pe.payment_timestamp >= $2
       AND NOT EXISTS (
         SELECT 1
         FROM subscription_cancellations sc
@@ -164,25 +244,29 @@ export async function computeCreatorMetrics(
           AND sc.cancel_timestamp   >= pe.payment_timestamp
       )
     `,
-    [creatorAddress]
+    [creatorAddress, cutoffUnix]
   );
   const activeSubscribers = parseInt(activeResult.rows[0].count, 10);
 
-  // Entropy score from all payment rows.
-  const entropyScore = computeEntropyScore(payments);
+  // Entropy & anti-sybil trust signals from all payment rows.
+  const signals = computeTrustSignals(payments);
 
   // Upsert into creator_metrics.
   await pool.query(
     `
     INSERT INTO creator_metrics
       (creator_address, active_subscribers, lifetime_revenue_stroops,
-       churn_events, entropy_score, last_computed_at)
-    VALUES ($1, $2, $3, $4, $5, NOW())
+       churn_events, entropy_score, unique_payers, top_payer_share,
+       trust_tier, last_computed_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
     ON CONFLICT (creator_address) DO UPDATE SET
       active_subscribers       = EXCLUDED.active_subscribers,
       lifetime_revenue_stroops = EXCLUDED.lifetime_revenue_stroops,
       churn_events             = EXCLUDED.churn_events,
       entropy_score            = EXCLUDED.entropy_score,
+      unique_payers            = EXCLUDED.unique_payers,
+      top_payer_share          = EXCLUDED.top_payer_share,
+      trust_tier               = EXCLUDED.trust_tier,
       last_computed_at         = NOW()
     `,
     [
@@ -190,7 +274,10 @@ export async function computeCreatorMetrics(
       activeSubscribers,
       lifetimeRevenue.toString(), // pg driver accepts numeric strings for BIGINT
       churnEvents,
-      entropyScore,
+      signals.entropyScore,
+      signals.uniquePayers,
+      signals.topPayerShare,
+      signals.trustTier,
     ]
   );
 }

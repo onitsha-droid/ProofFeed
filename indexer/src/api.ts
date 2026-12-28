@@ -27,6 +27,9 @@ interface CreatorMetricsRow {
   lifetime_revenue_stroops: string;
   churn_events: string;
   entropy_score: string;
+  unique_payers: string;
+  top_payer_share: string;
+  trust_tier: string;
   last_computed_at: string;
 }
 
@@ -78,6 +81,9 @@ function makeRouter(pool: Pool): express.Router {
              lifetime_revenue_stroops,
              churn_events,
              entropy_score,
+             unique_payers,
+             top_payer_share,
+             trust_tier,
              last_computed_at
            FROM creator_metrics
            WHERE creator_address = $1`,
@@ -85,14 +91,14 @@ function makeRouter(pool: Pool): express.Router {
         );
 
         if (result.rows.length === 0) {
-          // Creator exists on-chain but the indexer hasn't seen any events yet,
-          // or the address is simply unknown — return zeroed defaults so the
-          // dashboard can still render without erroring.
           return res.json({
             activeSubscribers: 0,
             lifetimeRevenueStroops: '0',
             churnEvents: 0,
             entropyScore: null,
+            uniquePayers: 0,
+            topPayerShare: 0,
+            trustTier: 'insufficient_data',
           });
         }
 
@@ -103,6 +109,9 @@ function makeRouter(pool: Pool): express.Router {
           churnEvents: Number(row.churn_events),
           entropyScore:
             row.entropy_score != null ? Number(row.entropy_score) : null,
+          uniquePayers: Number(row.unique_payers ?? 0),
+          topPayerShare: Number(row.top_payer_share ?? 0),
+          trustTier: row.trust_tier ?? 'insufficient_data',
         });
       } catch (err) {
         return next(err);
@@ -183,6 +192,95 @@ function makeRouter(pool: Pool): express.Router {
           openDisputes: Number(row.open_disputes),
           totalDisputes: Number(row.total_disputes),
           upheldDisputes: Number(row.upheld_disputes),
+        });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // ---- Combined verifiable creator receipt --------------------------------
+  //
+  // Single ecosystem-friendly endpoint combining audience metrics, sybil
+  // trust tier, and ReputationStake standing for badges, agencies, and
+  // downstream Stellar apps.
+  router.get(
+    '/api/creators/:address/verify',
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { address } = req.params;
+
+      try {
+        const [metricsResult, repResult] = await Promise.all([
+          pool.query<CreatorMetricsRow>(
+            `SELECT
+               creator_address,
+               active_subscribers,
+               lifetime_revenue_stroops,
+               churn_events,
+               entropy_score,
+               unique_payers,
+               top_payer_share,
+               trust_tier,
+               last_computed_at
+             FROM creator_metrics
+             WHERE creator_address = $1`,
+            [address]
+          ),
+          pool.query<CreatorReputationRow>(
+            `SELECT
+               creator_address,
+               staked_amount_stroops,
+               open_disputes,
+               total_disputes,
+               upheld_disputes
+             FROM creator_reputation
+             WHERE creator_address = $1`,
+            [address]
+          ),
+        ]);
+
+        const m = metricsResult.rows[0];
+        const r = repResult.rows[0];
+        const upheldDisputes = r ? Number(r.upheld_disputes) : 0;
+        const trustTier = m?.trust_tier ?? 'insufficient_data';
+
+        return res.json({
+          creatorAddress: address,
+          verifiedAt: new Date().toISOString(),
+          eligibleForEscrow: upheldDisputes === 0,
+          metrics: m
+            ? {
+                activeSubscribers: Number(m.active_subscribers),
+                lifetimeRevenueStroops: m.lifetime_revenue_stroops,
+                churnEvents: Number(m.churn_events),
+                entropyScore:
+                  m.entropy_score != null ? Number(m.entropy_score) : null,
+                uniquePayers: Number(m.unique_payers ?? 0),
+                topPayerShare: Number(m.top_payer_share ?? 0),
+                trustTier,
+              }
+            : {
+                activeSubscribers: 0,
+                lifetimeRevenueStroops: '0',
+                churnEvents: 0,
+                entropyScore: null,
+                uniquePayers: 0,
+                topPayerShare: 0,
+                trustTier: 'insufficient_data',
+              },
+          reputation: r
+            ? {
+                stakedAmountStroops: r.staked_amount_stroops,
+                openDisputes: Number(r.open_disputes),
+                totalDisputes: Number(r.total_disputes),
+                upheldDisputes,
+              }
+            : {
+                stakedAmountStroops: '0',
+                openDisputes: 0,
+                totalDisputes: 0,
+                upheldDisputes: 0,
+              },
         });
       } catch (err) {
         return next(err);

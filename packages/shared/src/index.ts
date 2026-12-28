@@ -41,6 +41,15 @@ export interface CreatorMetrics {
    * null when there are fewer than 2 payments recorded (insufficient data).
    */
   entropyScore: number | null;
+
+  /** Distinct subscriber wallets observed across all payments. */
+  uniquePayers?: number;
+
+  /** Fraction of total payment volume from the single largest payer (0–1). */
+  topPayerShare?: number;
+
+  /** Coarse trust bucket for dashboards and ecosystem integrators. */
+  trustTier?: 'high' | 'medium' | 'low' | 'insufficient_data';
 }
 
 /**
@@ -106,4 +115,16 @@ export interface ReputationStatus {
   openDisputes: number;
   totalDisputes: number;
   upheldDisputes: number;
+}
+
+/**
+ * Combined verifiable creator receipt returned by:
+ *   GET /api/creators/:address/verify
+ */
+export interface VerificationReceipt {
+  creatorAddress: string;
+  verifiedAt: string;
+  eligibleForEscrow: boolean;
+  metrics: CreatorMetrics;
+  reputation: ReputationStatus;
 }

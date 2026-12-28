@@ -1,6 +1,6 @@
 import { Address, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { parseEvent } from '../parser';
-import { computeEntropyScore } from '../metrics';
+import { computeEntropyScore, computeTrustSignals } from '../metrics';
 import type { PaymentRow } from '../types';
 
 const CREATOR = Keypair.random().publicKey();
@@ -122,5 +122,40 @@ describe('metrics.computeEntropyScore', () => {
 
     expect(computeEntropyScore(sybil)).toBeLessThan(0.1);
     expect(computeEntropyScore(organic)).toBeGreaterThan(0.6);
+
+    const sybilSignals = computeTrustSignals(sybil);
+    expect(sybilSignals.uniquePayers).toBe(1);
+    expect(sybilSignals.topPayerShare).toBe(1);
+    expect(sybilSignals.trustTier).toBe('low');
+
+    const organicSignals = computeTrustSignals(organic);
+    expect(organicSignals.uniquePayers).toBe(4);
+    expect(organicSignals.topPayerShare).toBe(0.5);
+    expect(organicSignals.trustTier).toBe('high');
+  });
+
+  it('parses DisputeExpired events cleanly', () => {
+    const expiredRaw = {
+      contractId: CONTRACT,
+      ledger: 200,
+      txHash: 'txexpired',
+      topic: [xdr.ScVal.scvSymbol('DisputeExpired')],
+      value: makeMap([
+        ['dispute_id', nativeToScVal(3, { type: 'u32' })],
+        ['creator', new Address(CREATOR).toScVal()],
+        ['disputer', new Address(SUBSCRIBER).toScVal()],
+        ['bond_refunded', nativeToScVal(10_000_000n, { type: 'i128' })],
+        ['ledger', nativeToScVal(200, { type: 'u32' })],
+      ]),
+    };
+
+    expect(parseEvent(expiredRaw)).toMatchObject({
+      kind: 'DisputeExpired',
+      disputeId: 3,
+      creator: CREATOR,
+      disputer: SUBSCRIBER,
+      bondRefundedStroops: 10_000_000n,
+      ledger: 200,
+    });
   });
 });

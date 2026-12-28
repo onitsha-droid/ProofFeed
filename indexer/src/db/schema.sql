@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS raw_events (
                              'StakeDeposited',
                              'StakeWithdrawn',
                              'DisputeOpened',
-                             'DisputeResolved'
+                             'DisputeResolved',
+                             'DisputeExpired'
                          )),
     ledger_sequence  BIGINT      NOT NULL,
     transaction_hash TEXT        NOT NULL,
@@ -91,8 +92,16 @@ CREATE TABLE IF NOT EXISTS creator_metrics (
     lifetime_revenue_stroops BIGINT           NOT NULL DEFAULT 0,
     churn_events             INT              NOT NULL DEFAULT 0,
     entropy_score            DOUBLE PRECISION,
+    unique_payers            INT              NOT NULL DEFAULT 0,
+    top_payer_share          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    trust_tier               TEXT             NOT NULL DEFAULT 'insufficient_data',
     last_computed_at         TIMESTAMPTZ      NOT NULL DEFAULT NOW()
 );
+
+-- Ensure columns exist when migrating an existing database.
+ALTER TABLE creator_metrics ADD COLUMN IF NOT EXISTS unique_payers   INT              NOT NULL DEFAULT 0;
+ALTER TABLE creator_metrics ADD COLUMN IF NOT EXISTS top_payer_share DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE creator_metrics ADD COLUMN IF NOT EXISTS trust_tier      TEXT             NOT NULL DEFAULT 'insufficient_data';
 
 -- ---------------------------------------------------------------------------
 -- cohort_retention

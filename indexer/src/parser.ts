@@ -38,6 +38,7 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
 import {
   CreatorRegisteredEvent,
+  DisputeExpiredEvent,
   DisputeOpenedEvent,
   DisputeResolvedEvent,
   PaymentRecordedEvent,
@@ -378,6 +379,35 @@ function parseDisputeResolved(
   };
 }
 
+function parseDisputeExpired(
+  raw: RawSorobanEvent,
+  fields: Map<string, xdr.ScVal>
+): DisputeExpiredEvent {
+  const disputeId = fields.get('dispute_id');
+  const creator = fields.get('creator');
+  const disputer = fields.get('disputer');
+  const bondRefunded = fields.get('bond_refunded');
+  const ledger = fields.get('ledger');
+
+  if (!disputeId || !creator || !disputer || !bondRefunded || !ledger) {
+    throw new Error(
+      `DisputeExpired: missing fields. Got: ${[...fields.keys()].join(', ')}`
+    );
+  }
+
+  return {
+    kind: 'DisputeExpired',
+    contractId: raw.contractId,
+    ledgerSequence: raw.ledger,
+    transactionHash: raw.txHash,
+    disputeId: scValToU32(disputeId),
+    creator: scValToAddress(creator),
+    disputer: scValToAddress(disputer),
+    bondRefundedStroops: scValToBigInt(bondRefunded),
+    ledger: scValToU32(ledger),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -430,6 +460,8 @@ export function parseEvent(raw: RawSorobanEvent): SorobanEvent | null {
         return parseDisputeOpened(raw, fields);
       case 'DisputeResolved':
         return parseDisputeResolved(raw, fields);
+      case 'DisputeExpired':
+        return parseDisputeExpired(raw, fields);
       default:
         console.debug(`[parser] Skipping unknown event type: ${eventName}`);
         return null;

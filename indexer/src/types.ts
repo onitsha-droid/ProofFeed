@@ -141,6 +141,18 @@ export interface DisputeResolvedEvent {
   ledger: number;
 }
 
+export interface DisputeExpiredEvent {
+  kind: 'DisputeExpired';
+  contractId: string;
+  ledgerSequence: number;
+  transactionHash: string;
+  disputeId: number;
+  creator: string;
+  disputer: string;
+  bondRefundedStroops: bigint;
+  ledger: number;
+}
+
 // ---------------------------------------------------------------------------
 // Union type
 // ---------------------------------------------------------------------------
@@ -155,7 +167,8 @@ export type SorobanEvent =
   | StakeDepositedEvent
   | StakeWithdrawnEvent
   | DisputeOpenedEvent
-  | DisputeResolvedEvent;
+  | DisputeResolvedEvent
+  | DisputeExpiredEvent;
 
 // ---------------------------------------------------------------------------
 // Type guards
@@ -204,6 +217,12 @@ export function isDisputeResolvedEvent(
   e: SorobanEvent
 ): e is DisputeResolvedEvent {
   return 'slashed' in e;
+}
+
+export function isDisputeExpiredEvent(
+  e: SorobanEvent
+): e is DisputeExpiredEvent {
+  return 'kind' in e && e.kind === 'DisputeExpired';
 }
 
 // ---------------------------------------------------------------------------

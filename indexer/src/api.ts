@@ -50,6 +50,64 @@ interface CreatorReputationRow {
   upheld_disputes: string;
 }
 
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Renders a shields.io-style live SVG verification badge for GitHub READMEs,
+ * Notion, Substack, and personal sites.
+ */
+export function renderBadgeSvg(opts: {
+  activeSubscribers: number;
+  trustTier: string;
+  eligibleForEscrow: boolean;
+}): string {
+  const label = 'ProofFeed';
+  const tierColor: Record<string, string> = {
+    high: '#16a34a',
+    medium: '#d97706',
+    low: '#dc2626',
+    insufficient_data: '#64748b',
+  };
+  const color = opts.eligibleForEscrow
+    ? tierColor[opts.trustTier] ?? '#64748b'
+    : '#dc2626';
+  const tierText =
+    opts.trustTier === 'insufficient_data'
+      ? 'new'
+      : opts.trustTier.toUpperCase();
+  const value = opts.eligibleForEscrow
+    ? `${opts.activeSubscribers} active · ${tierText}`
+    : 'SLASHED';
+
+  const leftW = 74;
+  const rightW = Math.max(96, value.length * 7 + 18);
+  const totalW = leftW + rightW;
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="20" role="img" aria-label="${escapeXml(label)}: ${escapeXml(value)}">
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="r"><rect width="${totalW}" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="${leftW}" height="20" fill="#1e293b"/>
+    <rect x="${leftW}" width="${rightW}" height="20" fill="${color}"/>
+    <rect width="${totalW}" height="20" fill="url(#s)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="11">
+    <text x="${leftW / 2}" y="14">${escapeXml(label)}</text>
+    <text x="${leftW + rightW / 2}" y="14">${escapeXml(value)}</text>
+  </g>
+</svg>`;
+}
+
 // ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
@@ -285,6 +343,81 @@ function makeRouter(pool: Pool): express.Router {
       } catch (err) {
         return next(err);
       }
+    }
+  );
+
+  // ---- Live SVG verification badge ----------------------------------------
+  //
+  // Drop-in badge for READMEs, portfolios, and media kits:
+  //   <img src="https://<indexer>/api/creators/<G...>/badge.svg" alt="ProofFeed" />
+  router.get(
+    '/api/creators/:address/badge.svg',
+    async (req: Request, res: Response, next: NextFunction) => {
+      const { address } = req.params;
+
+      try {
+        const [metricsResult, repResult] = await Promise.all([
+          pool.query<CreatorMetricsRow>(
+            `SELECT active_subscribers, trust_tier FROM creator_metrics WHERE creator_address = $1`,
+            [address]
+          ),
+          pool.query<CreatorReputationRow>(
+            `SELECT upheld_disputes FROM creator_reputation WHERE creator_address = $1`,
+            [address]
+          ),
+        ]);
+
+        const m = metricsResult.rows[0];
+        const r = repResult.rows[0];
+        const svg = renderBadgeSvg({
+          activeSubscribers: m ? Number(m.active_subscribers) : 0,
+          trustTier: m?.trust_tier ?? 'insufficient_data',
+          eligibleForEscrow: r ? Number(r.upheld_disputes) === 0 : true,
+        });
+
+        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=60');
+        return res.send(svg);
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // ---- Drop-in embeddable JS widget ---------------------------------------
+  //
+  // Usage:
+  //   <div data-prooffeed-creator="G..."></div>
+  //   <script src="https://<indexer>/api/creators/G.../embed.js" async></script>
+  router.get(
+    '/api/creators/:address/embed.js',
+    (req: Request, res: Response) => {
+      const address = req.params.address.replace(/[^A-Z0-9]/g, '');
+      const baseUrl = `${req.protocol}://${req.get('host')}`;
+      const script = `(function(){
+  var addr=${JSON.stringify(address)};
+  var api=${JSON.stringify(baseUrl)}+"/api/creators/"+addr+"/verify";
+  var targets=document.querySelectorAll('[data-prooffeed-creator="'+addr+'"]');
+  if(!targets.length){return;}
+  fetch(api).then(function(r){return r.json();}).then(function(d){
+    var m=d.metrics||{};
+    var ok=d.eligibleForEscrow!==false;
+    var usdc=(Number(m.lifetimeRevenueStroops||"0")/1e7).toFixed(2);
+    var html='<div style="font-family:system-ui,sans-serif;border:1px solid #334155;border-radius:8px;padding:12px 16px;background:#0f172a;color:#f8fafc;max-width:320px;">'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">'
+      +'<strong style="font-size:13px;">ProofFeed Verified</strong>'
+      +'<span style="font-size:11px;padding:2px 6px;border-radius:999px;background:'+(ok?'#16a34a':'#dc2626')+';">'+(ok?String(m.trustTier||'new').toUpperCase():'SLASHED')+'</span>'
+      +'</div>'
+      +'<div style="font-size:12px;color:#cbd5e1;">Active subs: <strong>'+(m.activeSubscribers||0)+'</strong> &middot; Revenue: <strong>$'+usdc+'</strong></div>'
+      +'<div style="font-size:10px;color:#64748b;margin-top:6px;">Verified on Stellar ledger</div>'
+      +'</div>';
+    targets.forEach(function(el){el.innerHTML=html;});
+  }).catch(function(){});
+})();`;
+
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      return res.send(script);
     }
   );
 

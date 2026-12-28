@@ -1,6 +1,7 @@
 import { Address, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { parseEvent } from '../parser';
 import { computeEntropyScore, computeTrustSignals } from '../metrics';
+import { renderBadgeSvg } from '../api';
 import type { PaymentRow } from '../types';
 
 const CREATOR = Keypair.random().publicKey();
@@ -157,5 +158,24 @@ describe('metrics.computeEntropyScore', () => {
       bondRefundedStroops: 10_000_000n,
       ledger: 200,
     });
+  });
+
+  it('renders live SVG verification badges for verified and slashed creators', () => {
+    const okSvg = renderBadgeSvg({
+      activeSubscribers: 42,
+      trustTier: 'high',
+      eligibleForEscrow: true,
+    });
+    expect(okSvg).toContain('42 active');
+    expect(okSvg).toContain('HIGH');
+    expect(okSvg).toContain('#16a34a');
+
+    const slashedSvg = renderBadgeSvg({
+      activeSubscribers: 42,
+      trustTier: 'high',
+      eligibleForEscrow: false,
+    });
+    expect(slashedSvg).toContain('SLASHED');
+    expect(slashedSvg).toContain('#dc2626');
   });
 });

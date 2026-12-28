@@ -91,34 +91,28 @@ Instead of competing with Patreon or OnlyFans on creator UX, ProofFeed competes 
 ### `SubscriptionRegistry` contract
 
 Core responsibilities:
-- Register creators and their subscription tiers/pricing.
-- Accept subscription payments and pay-per-unlock payments in a supported stablecoin.
-- Emit structured events for every payment: `subscriber`, `creator`, `amount`, `timestamp`, `is_renewal`.
+- Register creators and their subscription tiers/pricing (non-positive prices rejected).
+- Accept subscription and renewal payments in a configured stablecoin SAC token with real on-chain settlement.
+- Enforce renewal cooldowns and explicit subscription expiry (`is_subscription_active`), allowing lapsed subscribers to re-subscribe without inflating active counts.
+- Bound per-pair on-chain payment history (`MAX_STORED_HISTORY = 24`) while emitting complete `PaymentRecorded` events for off-chain indexers.
+- Extend Soroban instance and persistent TTLs on reads/writes to prevent silent ledger archival.
 - Track per-creator aggregate state: active subscriber count, lifetime revenue, churn events.
-
-Representative interface (illustrative — not final):
-
-```rust
-pub trait SubscriptionRegistry {
-    fn register_creator(env: Env, creator: Address, tiers: Vec<Tier>);
-    fn subscribe(env: Env, subscriber: Address, creator: Address, tier_id: u32);
-    fn renew(env: Env, subscriber: Address, creator: Address);
-    fn cancel(env: Env, subscriber: Address, creator: Address);
-    fn get_creator_stats(env: Env, creator: Address) -> CreatorStats;
-    fn get_subscriber_history(env: Env, subscriber: Address, creator: Address) -> Vec<PaymentEvent>;
-}
-```
 
 ### `ReputationStake` contract
 
-- Allows creators to lock collateral as a trust signal.
-- Defines a lightweight dispute/arbitration flow for brands to challenge suspected fraud.
-- Slashes stake on a successful dispute, returns stake after a cooldown period with no disputes.
+- Locks real SAC stablecoin collateral as a trust signal for brands.
+- Requires an anti-griefing `dispute_bond` to open a dispute (refunded if upheld or expired; slashed if rejected).
+- Supports permissionless `expire_dispute` after `dispute_timeout_ledgers` so arbitrator inaction cannot freeze creator collateral indefinitely.
+- Tracks `slashed_count` and exposes `is_slashed(creator) -> bool` for cross-contract escrow checks.
+- Extends Soroban instance and persistent TTLs on reads/writes.
 
-### `SponsorshipEscrow` contract (stretch goal)
+### `SponsorshipEscrow` contract
 
-- Holds brand-funded sponsorship payouts.
-- Releases funds automatically based on verified subscriber growth thresholds read from `SubscriptionRegistry`.
+- Holds brand-funded stablecoin sponsorship payouts in escrow.
+- Snapshots baseline `SubscriptionRegistry` stats at `create_campaign` time so milestones enforce **incremental net-new growth** rather than pre-existing lifetime totals.
+- Optionally checks `ReputationStake::is_slashed(creator)` before allowing `claim`, blocking payouts to slashed creators.
+- Allows permissionless brand `refund` after `deadline_ledger` passes unclaimed.
+- Extends Soroban instance and persistent TTLs on reads/writes.
 
 ## Tech Stack
 
@@ -215,15 +209,15 @@ Full on-chain transparency creates tension with subscriber privacy. ProofFeed's 
 
 ## Roadmap
 
-- [x] `SubscriptionRegistry` contract (subscribe, renew, cancel, stats)
+- [x] `SubscriptionRegistry` contract (SAC settlement, expiry, cooldown, bounded history, TTLs)
 - [x] Creator dashboard: onboarding, tier setup, self-view of verified stats
 - [x] Brand dashboard: lookup by contract address, auto-generated proof-of-audience report
-- [x] Shareable, live-resolving verification badge
-- [x] Payment entropy scoring engine
-- [x] `ReputationStake` contract + dispute/arbitration flow
-      *(contract implemented and tested; brand-facing UI surface for staking/dispute status not yet built)*
-- [ ] `SponsorshipEscrow` contract for performance-based sponsorship payouts
-- [ ] Multi-currency / anchor integration for regional stablecoin rails
+- [x] Shareable, live-resolving verification badge & `/api/creators/:address/verify` receipt API
+- [x] Sybil-aware payment entropy, concentration risk & trust-tier scoring engine
+- [x] `ReputationStake` contract (SAC collateral, dispute bond, dispute expiry, `is_slashed`)
+- [x] `SponsorshipEscrow` contract (delta milestone snapshots, cross-contract `is_slashed` guard, refunds)
+- [ ] Multi-currency / SEP-24 anchor off-ramp integration for regional stablecoin rails
+- [ ] SEP-10 / anchor-backed wallet trust attestations
 - [ ] Zero-knowledge aggregate proofs (research phase)
 
 ## Contributing

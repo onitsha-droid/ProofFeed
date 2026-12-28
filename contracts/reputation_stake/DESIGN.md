@@ -107,14 +107,15 @@ contributors reading this code:
 
 | Feature | Reason deferred |
 |---|---|
-| **Multi-arbitrator juries** | Requires on-chain voting or multi-sig quorum logic; too complex for MVP |
-| **Appeals** | A resolved dispute is final.  Implementing an appeal changes the state machine significantly. |
-| **Decentralised evidence storage** | `evidence_ref` is a short opaque string (e.g. IPFS CID, URL, hash).  Full evidence content is stored off-chain by the disputer; the contract only records a pointer. |
-| **Stablecoin token transfer** | `stake` and `slash` currently update an in-contract counter.  A TODO marks where the `transfer` call to a stablecoin contract must be inserted when the token integration is finalised. |
+| **Stablecoin token transfer** | **Implemented** — `stake`, `withdraw`, `slash`, and dispute bonds all execute real SAC token transfers. |
+| **Dispute bonds & expiry** | **Implemented** — `raise_dispute` locks `config.dispute_bond` (refunded if upheld/expired, slashed if rejected); `expire_dispute` unblocks creators after `dispute_timeout_ledgers`. |
+| **Cross-contract slashing check** | **Implemented** — exposes `is_slashed(creator) -> bool`, queried directly by `SponsorshipEscrow::claim`. |
+| **Multi-arbitrator juries** | Arbitrator can be a Soroban multi-sig account; on-chain DAO voting is out of scope for v1. |
+| **Appeals** | A resolved dispute is final. |
+| **Decentralised evidence storage** | `evidence_ref` is a short opaque string (e.g. IPFS CID, URL, hash). |
 | **Staking by delegates** | Only the creator address can stake on their own behalf (`creator.require_auth()`). |
-| **Variable slash amounts** | A slash currently zeroes the full stake.  Partial slashes (e.g. slash 50 %) are not supported. |
-| **Dispute expiry** | An open dispute never expires.  A creator whose stake is disputed is blocked from withdrawing indefinitely until the arbitrator acts.  A timeout mechanism is a reasonable future addition. |
-| **Multiple concurrent stakes** | A creator can hold only one stake at a time.  They must withdraw before re-staking. |
+| **Variable slash amounts** | A slash currently zeroes the full stake. |
+| **Multiple concurrent stakes** | A creator can hold only one stake at a time. |
 
 ---
 

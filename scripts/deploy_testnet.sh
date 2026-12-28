@@ -25,6 +25,8 @@ IDENTITY="$1"
 NETWORK="testnet"
 RENEWAL_COOLDOWN_SECS="${RENEWAL_COOLDOWN_SECS:-2505600}" # ~29 days
 STAKE_COOLDOWN_LEDGERS="${STAKE_COOLDOWN_LEDGERS:-120960}" # ~7 days
+DISPUTE_BOND="${DISPUTE_BOND:-10000000}" # 1 USDC / 1 XLM in stroops (7 decimals)
+DISPUTE_TIMEOUT_LEDGERS="${DISPUTE_TIMEOUT_LEDGERS:-241920}" # ~14 days
 
 CLI_BIN="${STELLAR_CLI:-stellar}"
 if ! command -v "${CLI_BIN}" >/dev/null 2>&1; then
@@ -80,7 +82,9 @@ echo "==> Initializing ReputationStake..."
   --arbitrator "${ADMIN_ADDR}" \
   --cooldown_ledgers "${STAKE_COOLDOWN_LEDGERS}" \
   --token "${TOKEN_ID}" \
-  --slash_recipient "${ADMIN_ADDR}"
+  --slash_recipient "${ADMIN_ADDR}" \
+  --dispute_bond "${DISPUTE_BOND}" \
+  --dispute_timeout_ledgers "${DISPUTE_TIMEOUT_LEDGERS}"
 
 echo ""
 echo "==> Deployment & initialization complete!"

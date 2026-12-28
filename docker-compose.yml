@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-prooffeed}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./indexer/src/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-prooffeed}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  indexer:
+    build:
+      context: .
+      dockerfile: indexer/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-prooffeed}
+      SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}
+      CONTRACT_ID: ${CONTRACT_ID:?Set CONTRACT_ID to deployed SubscriptionRegistry ID}
+      REPUTATION_CONTRACT_ID: ${REPUTATION_CONTRACT_ID:-}
+      API_PORT: 3001
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      SUBSCRIPTION_PERIOD_SECS: ${SUBSCRIPTION_PERIOD_SECS:-2678400}
+    ports:
+      - "${API_PORT:-3001}:3001"
+
+volumes:
+  pgdata:
